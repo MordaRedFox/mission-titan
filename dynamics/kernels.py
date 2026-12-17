@@ -6,7 +6,6 @@
 """
 
 import logging
-from typing import Final
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
@@ -16,7 +15,7 @@ from spiceypy.utils.exceptions import SpiceyError
 
 logger = logging.getLogger(__name__)
 # Приоритет типов: LSK -> PCK -> GM -> FK -> binary PCK -> SPK
-_PRIORITY: Final[dict[str, int]] = {
+_PRIORITY: dict[str, int] = {
     ".tls": 0,
     ".tpc": 1,
     ".tcp": 1,
