@@ -1,8 +1,8 @@
 """
 Оркестратор миссии: Ламберт -> отлет -> пристрелка -> отчет.
-Единственный модуль, знающий о сценарии целиком; физика, эфемериды,
-интегрирование и коррекция остаются независимыми.
-Ресурсы (эфемериды, каталог) внедряются через MissionContext
+Модуль знает порядок этапов, но не знает ни одной конкретной миссии:
+все параметры, включая состав тел и коэффициенты продолжения, приходят
+из MissionConfig. Ресурсы внедряются через MissionContext
 """
 
 import json
@@ -16,7 +16,7 @@ import spiceypy as spice
 from targeting.bplane import aim_offset
 from targeting.corrector import RendezvousCorrector
 from . import kernels, lambert
-from .bodies import DEFAULT_SPECS, Body, build_catalog, find
+from .bodies import Body, build_catalog, find
 from .config import MissionConfig
 from .departure import Departure, lunar_departure
 from .ephemeris import ChebyshevEphemeris, SpiceEphemeris, load_or_build
@@ -57,11 +57,11 @@ def prepare(cfg: MissionConfig, horizon_days: float) -> MissionContext:
     """
     paths = kernels.load_kernels(cfg.kernel_dir)
     t0 = float(spice.str2et(cfg.start_utc))
-    t_lo = t0 - 30.0 * DAY
+    t_lo = t0 - cfg.margin_days * DAY
     t_hi = t0 + horizon_days * DAY
-    ids = [s[0] for s in DEFAULT_SPECS]
+    ids = list(cfg.bodies)
     kernels.check_coverage(ids, t_lo, t_hi)
-    catalog = build_catalog(DEFAULT_SPECS, t0, cfg.oblateness)
+    catalog = build_catalog(ids, t0, cfg.oblateness)
     source = SpiceEphemeris(ids)
     table = load_or_build(
         source, paths, t_lo, t_hi, cfg.cache_dir,
@@ -75,14 +75,15 @@ def prepare(cfg: MissionConfig, horizon_days: float) -> MissionContext:
     return MissionContext(table, catalog)
 
 
-def _ladder(offset: np.ndarray, start_radius: float,
-            floor_radius: float) -> list[np.ndarray]:
+def _ladder(offset: np.ndarray, start_radius: float, floor_radius: float,
+            ratio: float) -> list[np.ndarray]:
     """
     Строит лестницу продолжения по радиусу точки прицеливания
     Args:
         offset: Итоговый вектор смещения точки прицеливания, м
-        start_radius: Начальный (безопасный) радиус, м
+        start_radius: Начальный безопасный радиус, м
         floor_radius: Минимально допустимый радиус, м
+        ratio: Делитель радиуса на ступень
     Returns:
         Список векторов смещения от большого радиуса к целевому
     """
@@ -94,7 +95,7 @@ def _ladder(offset: np.ndarray, start_radius: float,
     radius = max(target, start_radius)
     radii = [radius]
     while radius > target * 1.05:
-        radius = max(target, radius / 20.0)
+        radius = max(target, radius / ratio)
         radii.append(radius)
     return [direction * r for r in radii]
 
@@ -144,7 +145,8 @@ def _departure(cfg: MissionConfig, eph: ChebyshevEphemeris,
     st_arr = eph.state(t_aim, cfg.target_id)
     mu_sun = find(catalog, 10).gm
     v1, v2 = lambert.solve(
-        st_dep[:3], st_arr[:3], cfg.flight_days * DAY, mu_sun, prograde=True,
+        st_dep[:3], st_arr[:3], cfg.flight_days * DAY, mu_sun,
+        prograde=cfg.prograde,
     )
     checks = lambert.invariants_error(
         st_dep[:3], st_arr[:3], v1, v2, mu_sun)
@@ -152,16 +154,18 @@ def _departure(cfg: MissionConfig, eph: ChebyshevEphemeris,
         "Ламберт: |v1|=%.1f м/с, |v2|=%.1f м/с, невязки %s",
         np.linalg.norm(v1), np.linalg.norm(v2), checks,
     )
-    if max(checks.values()) > 1.0e-8:
-        raise RuntimeError(f"Ламберт не прошёл проверку: {checks}")
+    if max(checks.values()) > cfg.lambert_check_tol:
+        raise RuntimeError(f"Ламберт не прошел проверку: {checks}")
+    normal = (None if cfg.departure_normal is None
+              else np.asarray(cfg.departure_normal, dtype=float))
     dep = lunar_departure(
         st_dep[:3], st_dep[3:], v1, body.gm,
-        body.radius + cfg.parking_altitude,
+        body.radius + cfg.parking_altitude, normal,
     )
     logger.info(
-        "Отлёт: v_inf=%.3f км/с, Delta-v=%.3f км/с, e=%.1f, цель=%s",
+        "Отлет: v_inf=%.3f км/с, Delta-v=%.3f км/с, e=%.1f, цель=%s",
         np.linalg.norm(dep.v_inf) / 1e3, dep.delta_v / 1e3,
-        dep.eccentricity, target.name,
+        dep.eccentricity, target.name_ru or target.name,
     )
     return dep, v2, checks
 
@@ -182,7 +186,7 @@ def run(cfg: MissionConfig, context: MissionContext | None = None,
     wall = time.perf_counter()
     if context is None:
         context = prepare(
-            cfg, cfg.flight_days + cfg.post_flight_days + 30.0)
+            cfg, cfg.flight_days + cfg.post_flight_days + cfg.margin_days)
     eph, catalog = context.ephemeris, context.catalog
     t0 = float(spice.str2et(cfg.start_utc))
     t_aim = t0 + cfg.flight_days * DAY
@@ -193,18 +197,20 @@ def run(cfg: MissionConfig, context: MissionContext | None = None,
             f"{eph.coverage[1]:.1f}], требуется [{t0:.1f}, {t_end:.1f}]"
         )
     field = NBodyField(eph, catalog, relativity=cfg.relativity)
+    departure = find(catalog, cfg.departure_id)
     target = find(catalog, cfg.target_id)
     primary = find(catalog, cfg.primary_id)
     dep, v_arr, checks = _departure(cfg, eph, catalog, t0, t_aim)
     offset = _aim_vector(cfg, eph, target, t_aim, v_arr)
-    guard = 0.7 * target.radius
-    floor = 0.9 * target.radius
+    guard = cfg.guard_radius_factor * target.radius
+    floor = cfg.floor_radius_factor * target.radius
     v0 = dep.v0.copy()
     total_iter = 0
     residual = float("inf")
     converged = False
     for stage, aim in enumerate(
-            _ladder(offset, cfg.continuation_start, floor)):
+            _ladder(offset, cfg.continuation_start, floor,
+                    cfg.continuation_ratio)):
         corrector = RendezvousCorrector(
             field, eph, cfg.target_id, t0, t_aim, dep.r0, aim,
             cfg.rtol, guard,
@@ -220,10 +226,12 @@ def run(cfg: MissionConfig, context: MissionContext | None = None,
             res.iterations, res.converged,
         )
     events = [apsis_event(eph, cfg.target_id),
-              distance_event(eph, cfg.target_id, 0.98 * target.radius)]
+              distance_event(eph, cfg.target_id,
+                             cfg.impact_radius_factor * target.radius)]
     want = (target.radius if cfg.aim_altitude is None
             else target.radius + cfg.aim_altitude)
-    peri_tol = max(1.0e3, 0.02 * (cfg.aim_altitude or 0.0))
+    peri_tol = max(cfg.periapsis_tol_min_m,
+                   cfg.periapsis_tol_rel * (cfg.aim_altitude or 0.0))
     for k in range(max(1, cfg.aim_refine_iters + 1)):
         prop = propagate(field, t0, np.concatenate((dep.r0, v0)), t_end,
                          rtol=cfg.rtol, events=events, dense=True)
@@ -263,6 +271,10 @@ def run(cfg: MissionConfig, context: MissionContext | None = None,
     report: dict[str, Any] = {
         "config": {k: str(v) if isinstance(v, Path) else v
                    for k, v in asdict(cfg).items()},
+        "mission_name": cfg.name,
+        "departure_name": departure.name_ru or departure.name,
+        "target_name": target.name_ru or target.name,
+        "primary_name": primary.name_ru or primary.name,
         "start_utc": cfg.start_utc,
         "start_et": t0,
         "aim_et": t_aim,
@@ -309,7 +321,8 @@ def run(cfg: MissionConfig, context: MissionContext | None = None,
     return report
 
 
-def _save(cfg: MissionConfig, prop: Propagation, report: dict[str, Any]) -> None:
+def _save(cfg: MissionConfig, prop: Propagation,
+          report: dict[str, Any]) -> None:
     """
     Сохраняет траекторию, JSON-метрики и текстовый отчет
     Args:
@@ -325,6 +338,8 @@ def _save(cfg: MissionConfig, prop: Propagation, report: dict[str, Any]) -> None
         start_et=report["start_et"], end_et=float(prop.t[-1]),
         start_utc=cfg.start_utc, target_id=cfg.target_id,
         departure_id=cfg.departure_id, primary_id=cfg.primary_id,
+        bodies=np.asarray(cfg.bodies, dtype=int),
+        mission_name=cfg.name,
         closest_approach_et=report["closest_approach_et"],
         min_distance=report["periapsis_m"],
         relative_speed=report["v_rel_target_m_s"],
@@ -336,11 +351,15 @@ def _save(cfg: MissionConfig, prop: Propagation, report: dict[str, Any]) -> None
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     circ = report["capture_circular"]
     ell = report["capture_elliptic"]
+    dep_name = report["departure_name"]
+    tgt_name = report["target_name"]
     lines = [
-        "=== ОТЧЕТ О ПЕРЕЛЕТЕ К ТИТАНУ ===",
-        f"Старт: {report['start_utc']}   схема: {cfg.mode}",
+        f"=== ОТЧЕТ О ПЕРЕЛЕТЕ: {dep_name} – {tgt_name} ===",
+        f"Миссия: {cfg.name or 'без имени'}   схема: {cfg.mode}",
+        f"Старт: {report['start_utc']}",
         f"Номинальный TOF: {cfg.flight_days:.1f} сут",
-        f"Степень эфемерид: {report['ephemeris_degree']}",
+        f"Притягивающих тел: {len(cfg.bodies)}, "
+        f"степень эфемерид: {report['ephemeris_degree']}",
         "",
         "--- Начальные условия ---",
         f"r0 = {report['r0_m']} м",
@@ -383,7 +402,7 @@ def _save(cfg: MissionConfig, prop: Propagation, report: dict[str, Any]) -> None
         f"{report['delta_v_total_m_s'] / 1e3:.4f} км/с",
         "",
         f"Шагов: {report['n_steps']}, вызовов RHS: {report['n_rhs_eval']}",
-        f"Время расчёта: {report['wall_time_s']:.2f} с",
+        f"Время расчета: {report['wall_time_s']:.2f} с",
     ]
     cfg.report_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     logger.info("Отчет сохранен: %s", cfg.report_file)
