@@ -1,0 +1,49 @@
+# mission.yaml - начальные условия и настройки расчета миссии.
+# Единицы: *_km - километры, *_deg - градусы, *_m - метры, *_s - секунды.
+# Внутри все переводится в СИ и радианы загрузчиком dynamics/config.py
+
+mission:
+  name: Луна - Титан, облет
+  mode: flyby                      # flyby | orbiter
+  start_utc: "2027-08-01T00:00:00"
+  flight_days: 870.0               # номинальное время перелета по Ламберту
+  post_flight_days: 30.0           # запас интегрирования после прицеливания
+  prograde: true                   # прямая ветвь переноса
+  departure_id: 301                # NAIF ID тела отлета
+  parking_altitude_km: 10000.0     # высота круговой парковки
+  departure_normal: auto           # auto | [nx, ny, nz] - нормаль парковки
+  target_id: 606                   # NAIF ID цели
+  primary_id: 699                  # центральное тело цели (сфера Хилла)
+  aim_altitude_km: 1000.0          # null - прямое попадание
+  b_plane_angle_deg: 0.0           # сторона облета в B-плоскости
+  capture_apoapsis_km: 20000.0     # апоцентр целевой орбиты захвата
+
+model:
+  # Притягивающие тела. Порядок задает раскладку таблицы эфемерид
+  bodies: [10, 1, 2, 399, 301, 4, 5, 699, 603, 604, 605, 606, 608, 7, 8]
+  relativity: true                 # 1PN поправка Солнца
+  oblateness: true                 # J2 планет
+
+numerics:
+  rtol: 1.0e-13                    # рабочий допуск: перицентр точен до ~5 м
+  correction_tol_m: 1000.0         # допустимая невязка пристрелки
+  max_iterations: 12               # итераций Ньютона на этап
+  max_dv: 1000.0                   # предел нормы поправки за итерацию, м/с
+  aim_refine_iters: 2              # внешних уточнений перицентра
+  continuation_start_km: 500000.0  # безопасный старт лестницы продолжения
+  continuation_ratio: 20.0         # делитель радиуса на ступень
+  guard_radius_factor: 0.7         # вход в эту сферу - неудачный шаг
+  floor_radius_factor: 0.9         # минимальный радиус лестницы
+  impact_radius_factor: 0.98       # терминальное событие столкновения
+  periapsis_tol_rel: 0.02          # допуск перицентра относительно высоты
+  periapsis_tol_min_m: 1000.0      # нижний порог допуска перицентра
+  lambert_check_tol: 1.0e-8        # порог проверки инвариантов Ламберта
+  segment_days: 2.0                # интервал аппроксимации эфемерид
+  degree: 8                        # минимальная степень Чебышева
+  margin_days: 30.0                # поля покрытия эфемерид
+
+paths:
+  kernel_dir: data/ephemeris
+  cache_dir: data/cache
+  output_file: data/trajectory/trajectory.npz
+  report_file: data/reports/mission.txt
