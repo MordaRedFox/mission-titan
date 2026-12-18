@@ -1,8 +1,11 @@
 """
-Интерактивная 2D-анимация перелета с навигацией по сцене
-Навигация: колесо мыши - зум к курсору, перетаскивание - панорама,
-клавиши 1-4 - пресеты видов, F - следование за зондом с автозумом.
-Проигрывание: дробный темп, автопауза на максимальном сближении
+Интерактивная 2D-анимация перелета с навигацией по сцене.
+Все списки тел, масштабы видов, окна кадров, геометрия табло и пороги
+приходят из конфигурации отображения (Scene.viz) и производной геометрии
+(Scene.scales).
+Подписи тел раскладываются один раз при инициализации: смещение каждой
+подписи от своего тела заморожено в пунктах и дальше не пересчитывается,
+поэтому при проигрывании и зуме ничего не перескакивает
 """
 
 import time
@@ -15,95 +18,68 @@ from matplotlib.collections import LineCollection
 from matplotlib.colors import to_rgb
 from matplotlib.patches import (Circle, Ellipse, FancyBboxPatch, Polygon,
                                 Rectangle)
+from core.catalog import SUN_ID, has_rings, name_ru, spec
+from core.config import VIEW_NAMES
 from dynamics.bodies import find
+from .labels import LabelPlacement, LabelPlacer, LabelRequest
 from .scene import AU, DAY, Scene, ecliptic_au
 from .plots import osculating_ellipse
-from .space import (BODY_STYLE, HUD_ACCENT, HUD_DIM, HUD_TEXT, HUD_WARN,
-                    RING_COLOR, SPACE_BLACK, VOID_EDGE, make_stars,
-                    nebula_image, sun_layers)
+from .space import (HUD_ACCENT, HUD_DIM, HUD_TEXT, HUD_WARN, RING_COLOR,
+                    SPACE_BLACK, VOID_EDGE, body_core_color,
+                    body_glow_color, make_stars, nebula_image, sun_layers)
 
 
-_BODIES = (1, 2, 399, 301, 4, 5, 699, 606)
-_LABELLED = (1, 2, 399, 4, 5, 699, 606)
-_NAMES = {1: "МЕРКУРИЙ", 2: "ВЕНЕРА", 399: "ЗЕМЛЯ", 4: "МАРС",
-          5: "ЮПИТЕР", 699: "САТУРН", 606: "ТИТАН"}
-_LEGEND_NAMES = {1: "Меркурий", 2: "Венера", 399: "Земля", 4: "Марс",
-                 5: "Юпитер", 699: "Сатурн", 606: "Титан"}
-_HULL = np.array([[1.20, 0.0], [-0.55, 0.60], [-0.18, 0.0], [-0.55, -0.60]])
-_PANELS = np.array([[[0.05, 0.34], [0.05, 1.02]],
-                    [[0.05, -0.34], [0.05, -1.02]]])
-_BANDS = (("#7A1FA2", 0.35, 1.2), ("#FF2D95", 0.62, 1.9),
+_HULL: np.ndarray = np.array(
+    [[1.20, 0.0], [-0.55, 0.60], [-0.18, 0.0], [-0.55, -0.60]])
+_PANELS: np.ndarray = np.array([[[0.05, 0.34], [0.05, 1.02]],
+                                [[0.05, -0.34], [0.05, -1.02]]])
+_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("#7A1FA2", 0.35, 1.2), ("#FF2D95", 0.62, 1.9),
           ("#7FF3FF", 0.95, 2.6))
-_TRAIL_WINDOW = 90
-_PRESETS = (
-    ("1", "ОБЗОР", "overview", None),
-    ("2", "ВНУТРЕННИЕ", "inner", 2.0),
-    ("3", "САТУРН", "saturn", 0.14),
-    ("4", "ТИТАН", "titan", 2.4e-4),
-)
-_VMIN = 2.5e-5
-_BTN_X = (0.030, 0.150, 0.300, 0.415, 0.520, 0.665)
-_BTN_AUTO_X = 0.790
-_UI_BAND = 0.155
-_SIZE_CAP = 40000.0
-_GLOW_CAP = 60000.0
-_RATE_MIN = 0.125
-_RATE_MAX = 8.0
-# Табло телеметрии. Вся геометрия задана в базовых долях осей и
-# умножается на _HUD_SCALE, поэтому размер меняется одной константой
-_HUD_SCALE = 1.0 / 1.2
-_HUD_X = 0.018
-_HUD_Y = 0.972
-_HUD_W = 0.250 * _HUD_SCALE
-_HUD_H = 0.292 * _HUD_SCALE
-_HUD_FS = 8.4 * _HUD_SCALE
-_HUD_LS = 1.70
-_HUD_PAD = 0.020 * _HUD_SCALE
-_HUD_VAL_X = 0.168 * _HUD_SCALE
-_HUD_UNIT_X = 0.178 * _HUD_SCALE
-_HUD_TITLE_FS = 7.8 * _HUD_SCALE
-_HUD_PHASE_FS = 7.4 * _HUD_SCALE
-_HUD_FOOT_FS = 7.0 * _HUD_SCALE
-_HUD_ROWS = ("ДЕНЬ", "ДО ТИТАНА", "СКОРОСТЬ", "МАСШТАБ", "ОБЗОР")
-_HUD_EDGE = "#1E4A66"
-_HUD_UNIT = "#5F86A3"
+_LABEL_FS: float = 7.0
 
 
-def frame_times(scene: Scene, n_frames: int = 1800, cruise_fraction: float = 0.45,
-                approach_fraction: float = 0.25, approach_days: float = 3.0,
-                flyby_days: float = 0.05) -> np.ndarray:
+def frame_times(scene: Scene, n_frames: int | None = None,
+                cruise_fraction: float | None = None,
+                approach_fraction: float | None = None) -> np.ndarray:
     """
     Строит трехуровневую сетку кадров: крейсер, подход, пролет.
-    Пролет получает непропорционально много кадров: у перицентра
-    аппарат проходит десятки тысяч километров за минуты, и равномерная
-    сетка по времени дала бы всего несколько кадров на все сближение
+    Окна подхода и пролета задаются множителями масштаба пролета
+    tau = r_peri / v_rel, поэтому переносятся на любую миссию
     Args:
-        scene: Данные траектории
-        n_frames: Общее число кадров
-        cruise_fraction: Доля кадров на крейсерский участок
-        approach_fraction: Доля кадров на окно подхода
-        approach_days: Полуширина окна подхода, сут
-        flyby_days: Полуширина окна пролета, сут
+        scene: Данные траектории и настроек
+        n_frames: Общее число кадров; None - из конфигурации
+        cruise_fraction: Доля кадров крейсера; None - из конфигурации
+        approach_fraction: Доля кадров подхода; None - из конфигурации
     Returns:
         Возрастающий массив моментов времени, с TDB
     """
+    anim = scene.viz.animation
+    win = scene.viz.windows
+    total = int(anim.frames if n_frames is None else n_frames)
+    f_cruise = float(anim.cruise_fraction if cruise_fraction is None
+                     else cruise_fraction)
+    f_appr = float(anim.approach_fraction if approach_fraction is None
+                   else approach_fraction)
+    approach = win.approach_tau * scene.scales.tau_s
+    flyby = win.flyby_tau * scene.scales.tau_s
     t0, t1 = float(scene.t[0]), float(scene.t[-1])
     ca = float(scene.t_ca)
-    a_lo = max(t0, ca - approach_days * DAY)
-    a_hi = min(t1, ca + approach_days * DAY)
-    f_lo = max(a_lo, ca - flyby_days * DAY)
-    f_hi = min(a_hi, ca + flyby_days * DAY)
-    n_cruise = max(2, int(n_frames * cruise_fraction))
-    n_appr = max(2, int(n_frames * approach_fraction))
-    n_fly = max(2, n_frames - n_cruise - n_appr)
+    a_lo = max(t0, ca - approach)
+    a_hi = min(t1, ca + approach)
+    f_lo = max(a_lo, ca - flyby)
+    f_hi = min(a_hi, ca + flyby)
+    n_cruise = max(2, int(total * f_cruise))
+    n_appr = max(2, int(total * f_appr))
+    n_fly = max(2, total - n_cruise - n_appr)
     cruise = np.concatenate([
         np.linspace(t0, a_lo, n_cruise // 2, endpoint=False),
         np.linspace(a_hi, t1, n_cruise - n_cruise // 2)])
-    approach = np.concatenate([
+    approach_grid = np.concatenate([
         np.linspace(a_lo, f_lo, n_appr // 2, endpoint=False),
         np.linspace(f_hi, a_hi, n_appr - n_appr // 2)])
-    flyby = np.linspace(f_lo, f_hi, n_fly)
-    return np.unique(np.concatenate([cruise, approach, flyby]))
+    flyby_grid = np.linspace(f_lo, f_hi, n_fly)
+    return np.unique(np.concatenate([cruise, approach_grid, flyby_grid]))
 
 
 class SparkPool:
@@ -185,6 +161,22 @@ def _au_per_point(ax: Any, fig: Any) -> float:
     return (72.0 / fig.dpi) / px if px > 1e-9 else 0.0
 
 
+def _marker_sizes(radii: np.ndarray, fallback: np.ndarray,
+                  apt: float, cap: float) -> np.ndarray:
+    """
+    Площади маркеров тел по физическим радиусам и масштабу кадра
+    Args:
+        radii: Радиусы тел, а.е.
+        fallback: Базовые площади маркеров, пункты^2
+        apt: Масштаб а.е. на пункт
+        cap: Потолок площади маркера, пункты^2
+    Returns:
+        Массив площадей маркеров, пункты^2
+    """
+    radius_pt = radii / max(apt, 1e-18)
+    return np.clip(np.pi * radius_pt ** 2, fallback * 0.35, cap)
+
+
 def _group(value: float) -> str:
     """
     Форматирует целое с пробелами между разрядами
@@ -236,8 +228,8 @@ def _zoom_parts(factor: float) -> tuple[str, str]:
         Пара (число, единица)
     """
     if factor >= 100.0:
-        return _group(factor), "×"
-    return f"{factor:.1f}", "×"
+        return _group(factor), "x"
+    return f"{factor:.1f}", "x"
 
 
 def _nice_length(value: float) -> float:
@@ -258,7 +250,7 @@ def _nice_length(value: float) -> float:
 
 def _fmt_au(value: float) -> str:
     """
-    Форматирует расстояние в а.е., млн км или тыс. км.
+    Форматирует расстояние в а.е., млн км или тыс. км
     Args:
         value: Расстояние, а.е.
     Returns:
@@ -277,13 +269,15 @@ def _spikes(xy: np.ndarray, sizes: np.ndarray, length: float,
     """
     Строит дифракционные лучи для ярчайших звезд
     Args:
-        xy: Положения звезд, (n, 2), а.е
+        xy: Положения звезд, (n, 2), а.е.
         sizes: Площади маркеров, (n,)
-        length: Базовая длина луча, а.е
+        length: Базовая длина луча, а.е.
         n_bright: Сколько звезд получает лучи
     Returns:
         Список отрезков для LineCollection
     """
+    if len(sizes) == 0:
+        return []
     order = np.argsort(sizes)[-n_bright:]
     out: list[np.ndarray] = []
     for i in order:
@@ -294,57 +288,122 @@ def _spikes(xy: np.ndarray, sizes: np.ndarray, length: float,
     return out
 
 
-def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
-            save_path: Path | None = None, fps: int = 25, stars: int = 600,
-            nebula: bool = True, trail: bool = True, glow: bool = True,
-            labels: bool = True, sparks: bool = False, twinkle: int = 60,
-            seed: int = 11, dpi: int = 90, blit: bool = True,
-            view: str = "overview", speed: float = 1.0, autopause: bool = True,
-            figsize: tuple[float, float] = (12.0, 8.5)) -> FuncAnimation:
+def _presets(scene: Scene, overview: float
+             ) -> tuple[tuple[str, str, str, float], ...]:
+    """
+    Строит пресеты видов из геометрии миссии и множителей конфига
+    Args:
+        scene: Данные траектории и настроек
+        overview: Полувысота обзорного вида, а.е.
+    Returns:
+        Кортеж (клавиша, подпись, режим, полувысота в а.е.)
+    """
+    views = scene.viz.views
+    sc = scene.scales
+    primary = min(views.primary_orbit_factor * sc.target_orbit_au,
+                  views.primary_max_fraction * overview)
+    target = views.target_radius_factor * sc.target_radius_au
+    return (
+        ("1", "ОБЗОР", "overview", overview),
+        ("2", "ВНУТРЕННИЕ", "inner", views.inner_au),
+        ("3", name_ru(scene.primary_id).upper(), "primary", primary),
+        ("4", name_ru(scene.target_id).upper(), "target", target),
+    )
+
+
+def animate(scene: Scene, n_frames: int | None = None,
+            interval_ms: int | None = None, save_path: Path | None = None,
+            fps: int | None = None, stars: int | None = None,
+            nebula: bool | None = None, trail: bool | None = None,
+            glow: bool | None = None, labels: bool | None = None,
+            sparks: bool | None = None, twinkle: int | None = None,
+            seed: int | None = None, dpi: int | None = None,
+            blit: bool | None = None, view: str | None = None,
+            speed: float | None = None, autopause: bool | None = None,
+            figsize: tuple[float, float] | None = None) -> FuncAnimation:
     """
     Создает интерактивную 2D-анимацию перелета.
     Навигация: колесо - зум к курсору, перетаскивание - панорама,
     1-4 - пресеты, F - следование, 0 - сброс вида. Проигрывание:
-    пробел, R, стрелки, +/-, A – автопауза, T, G, S
+    пробел, R, стрелки, +/-, A - автопауза, T, G, L, P, S
     Args:
-        scene: Данные траектории и эфемерид
-        n_frames: Число кадров; 1800 при 25 кадр/с дают ~72 с
-        interval_ms: Интервал между кадрами, мс
+        scene: Данные траектории и настроек
+        n_frames: Число кадров; None - из конфигурации
+        interval_ms: Интервал между кадрами, мс; None - из конфигурации
         save_path: Путь GIF; None - интерактивный показ
-        fps: Частота кадров при сохранении
-        stars: Число звезд фона
-        nebula: Рисовать туманность
-        trail: Рисовать хвост зонда
-        glow: Рисовать свечение планет
-        labels: Подписывать планеты на сцене
-        sparks: Включить частицы двигателя
-        twinkle: Число мерцающих звезд
-        seed: Зерно генератора фона
-        dpi: Разрешение фигуры
-        blit: Использовать блиттинг
-        view: Начальный вид: overview, inner, saturn, titan, follow
-        speed: Темп проигрывания, кадров за такт (0.125..8)
-        autopause: Останавливаться на максимальном сближении
-        figsize: Размер фигуры в дюймах
+        fps: Частота кадров при сохранении; None - из конфигурации
+        stars: Число звезд фона; None - из конфигурации
+        nebula: Рисовать туманность; None - из конфигурации
+        trail: Рисовать хвост зонда; None - из конфигурации
+        glow: Рисовать свечение тел; None - из конфигурации
+        labels: Подписывать тела; None - из конфигурации
+        sparks: Включить частицы двигателя; None - из конфигурации
+        twinkle: Число мерцающих звезд; None - из конфигурации
+        seed: Зерно генератора фона; None - из конфигурации
+        dpi: Разрешение фигуры; None - из конфигурации
+        blit: Использовать блиттинг; None - из конфигурации
+        view: Начальный вид камеры; None - из конфигурации
+        speed: Темп проигрывания; None - из конфигурации
+        autopause: Остановка на сближении; None - из конфигурации
+        figsize: Размер фигуры; None - из конфигурации
     Returns:
         Объект FuncAnimation
     """
+    anim = scene.viz.animation
+    views = scene.viz.views
+    win = scene.viz.windows
+    hud = anim.hud
+    geo = scene.scales
+    n_frames = int(anim.frames if n_frames is None else n_frames)
+    interval_ms = int(anim.interval_ms if interval_ms is None
+                      else interval_ms)
+    fps = int(anim.fps if fps is None else fps)
+    stars = int(anim.stars if stars is None else stars)
+    twinkle = int(anim.twinkle if twinkle is None else twinkle)
+    seed = int(anim.seed if seed is None else seed)
+    dpi = int(anim.dpi if dpi is None else dpi)
+    speed = float(anim.speed if speed is None else speed)
+    figsize = tuple(anim.figsize if figsize is None else figsize)
+    nebula = anim.nebula if nebula is None else nebula
+    trail = anim.trail if trail is None else trail
+    glow = anim.glow if glow is None else glow
+    labels = anim.labels if labels is None else labels
+    sparks = anim.sparks if sparks is None else sparks
+    blit = anim.blit if blit is None else blit
+    autopause = anim.autopause if autopause is None else autopause
+    view = anim.view if view is None else view
+    if view not in VIEW_NAMES:
+        view = "overview"
+    bodies = tuple(scene.display.bodies)
+    labelled = tuple(b for b in scene.display.labels if b in bodies)
+    index = {b: k for k, b in enumerate(bodies)}
+    idx_target = index[scene.target_id]
+    idx_primary = index.get(scene.primary_id)
+    roles = (scene.target_id, scene.primary_id, scene.departure_id)
+    ranks = {b: roles.index(b) if b in roles else len(roles)
+             for b in bodies}
     times = frame_times(scene, n_frames)
     states = scene.spacecraft(times)
     sc = ecliptic_au(states[:, :3])
     speed_kms = np.linalg.norm(states[:, 3:], axis=1) / 1e3
-    tracks = {b: ecliptic_au(scene.body(b, times)) for b in _BODIES}
+    tracks = {b: ecliptic_au(scene.body(b, times)) for b in bodies}
     dist_km = scene.distance(scene.target_id, times) / 1e3
     dist_au = dist_km * 1e3 / AU
     days = scene.days(times)
-    mu_sun = find(scene.catalog, 10).gm
-    radii_au = {b: find(scene.catalog, b).radius / AU for b in _BODIES}
+    mu_sun = find(scene.catalog, SUN_ID).gm
+    radii_arr = np.array([find(scene.catalog, b).radius / AU
+                          for b in bodies])
     total = len(times)
     idx_ca = int(np.argmin(dist_km))
-    sys_limit = float(np.max(np.abs(sc))) * 1.20
-    vmax = sys_limit * 3.0
-    idx_sat = _BODIES.index(699)
-    idx_titan = _BODIES.index(606)
+    overview = views.overview_margin * geo.overview_au
+    presets = _presets(scene, overview)
+    vmin = views.zoom_min_radius_factor * geo.target_radius_au
+    vmax = views.zoom_max_factor * overview
+    follow_min = views.follow_min_radius_factor * geo.target_radius_au
+    follow_max = views.follow_max_fraction * overview
+    near_km = win.near_radius_factor * geo.target_radius_au * AU / 1e3
+    dep_up = name_ru(scene.departure_id).upper()
+    tgt_up = name_ru(scene.target_id).upper()
     fig, ax = plt.subplots(figsize=figsize, dpi=dpi)
     if save_path is not None:
         fig.set_dpi(min(dpi, 80))
@@ -353,17 +412,17 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
     for spine in ax.spines.values():
         spine.set_color("#1B3550")
     ax.tick_params(colors=HUD_DIM, labelsize=8)
-    ax.set_aspect("equal")
+    ax.set_aspect("equal", adjustable="box")
     ax.set_xlabel("X, а.е.", color=HUD_DIM, fontsize=9)
     ax.set_ylabel("Y, а.е.", color=HUD_DIM, fontsize=9)
     ax.grid(True, color="#123048", alpha=0.30, linestyle=":", linewidth=0.6)
-    fig.suptitle("МИССИЯ  ЛУНА → ТИТАН", color=HUD_TEXT, fontsize=16,
-                 fontweight="bold", y=0.972)
+    fig.suptitle(f"МИССИЯ  {dep_up} -> {tgt_up}", color=HUD_TEXT,
+                 fontsize=16, fontweight="bold", y=0.972)
     ax.set_title("Проекция на плоскость эклиптики J2000",
                  color=HUD_DIM, fontsize=9, pad=8)
     fig.tight_layout(rect=(0.0, 0.055, 1.0, 0.95))
     aspect = float(ax.bbox.width) / max(float(ax.bbox.height), 1.0)
-    target = {"cx": 0.0, "cy": 0.0, "h": sys_limit}
+    target = {"cx": 0.0, "cy": 0.0, "h": overview}
     cur = dict(target)
     applied = {"cx": np.nan, "cy": np.nan, "h": np.nan, "aspect": np.nan}
     use_blit = bool(blit) and save_path is None
@@ -372,9 +431,9 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
     nebula_img = None
     if nebula:
         nebula_img = ax.imshow(
-            nebula_image(size=240, seed=seed), origin="lower",
-            extent=(-sys_limit * aspect, sys_limit * aspect,
-                    -sys_limit, sys_limit),
+            nebula_image(size=anim.nebula_size, seed=seed), origin="lower",
+            extent=(-overview * aspect, overview * aspect,
+                    -overview, overview),
             interpolation="bilinear", zorder=0, aspect="auto")
     field = make_stars(stars, (0.0, 1.0), (0.0, 1.0), seed=seed + 4)
     star_norm = field.xy
@@ -384,20 +443,21 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
     spike_lc = LineCollection([], colors=[(0.85, 0.93, 1.0, 0.20)],
                               linewidths=0.6, zorder=2)
     ax.add_collection(spike_lc)
-    for body_id in (1, 2, 399, 4, 5, 699):
+    for body_id in scene.display.orbits:
         state0 = scene.ephemeris.state(scene.start_et, body_id)
         ellipse = osculating_ellipse(state0[:3], state0[3:], mu_sun, 400)
         if ellipse is not None:
             xy = ecliptic_au(ellipse)
-            ax.plot(xy[:, 0], xy[:, 1], color=BODY_STYLE[body_id][1],
+            ax.plot(xy[:, 0], xy[:, 1], color=body_glow_color(body_id),
                     alpha=0.20, linewidth=0.8, linestyle=(0, (1, 3)),
                     zorder=3)
     ax.plot(sc[:, 0], sc[:, 1], color="#4E7FA8", alpha=0.32,
             linewidth=0.9, zorder=3)
-    sun_colors, sun_sizes, sun_alphas = sun_layers()
-    ax.scatter(np.zeros(len(sun_sizes)), np.zeros(len(sun_sizes)),
-               s=sun_sizes, c=sun_colors, alpha=sun_alphas,
-               linewidths=0.0, zorder=6)
+    if scene.viz.display.include_sun:
+        sun_colors, sun_sizes, sun_alphas = sun_layers()
+        ax.scatter(np.zeros(len(sun_sizes)), np.zeros(len(sun_sizes)),
+                   s=sun_sizes, c=sun_colors, alpha=sun_alphas,
+                   linewidths=0.0, zorder=6)
     # Динамический слой
     tw_n = max(0, min(int(twinkle), len(star_norm)))
     if tw_n:
@@ -417,10 +477,10 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
                             s=tw_size, c=tw_color, alpha=tw_alpha,
                             linewidths=0.0, zorder=2)
     twinkle_sc.set_visible(tw_n > 0)
-    core_colors = np.array([to_rgb(BODY_STYLE[b][0]) for b in _BODIES])
-    glow_colors = np.array([to_rgb(BODY_STYLE[b][1]) for b in _BODIES])
-    base_sizes = np.array([BODY_STYLE[b][2] for b in _BODIES]) * 0.85
-    zeros = np.zeros((len(_BODIES), 2))
+    core_colors = np.array([to_rgb(body_core_color(b)) for b in bodies])
+    glow_colors = np.array([to_rgb(body_glow_color(b)) for b in bodies])
+    base_sizes = np.array([spec(b).marker for b in bodies]) * 0.85
+    zeros = np.zeros((len(bodies), 2))
     planet_glow = ax.scatter(zeros[:, 0], zeros[:, 1], s=base_sizes * 6.0,
                              c=glow_colors, alpha=0.11, linewidths=0.0,
                              zorder=4)
@@ -430,20 +490,26 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
     planet_spec = ax.scatter(zeros[:, 0], zeros[:, 1], s=base_sizes * 0.2,
                              color=(1.0, 1.0, 1.0), alpha=0.70,
                              linewidths=0.0, zorder=9)
-    ring_outer = Ellipse((0.0, 0.0), 1.0, 0.4, angle=-18.0, fill=False,
-                         edgecolor=RING_COLOR, linewidth=1.9, alpha=0.75,
-                         zorder=7)
-    ring_inner = Ellipse((0.0, 0.0), 0.7, 0.26, angle=-18.0, fill=False,
-                         edgecolor=RING_COLOR, linewidth=1.0, alpha=0.45,
-                         zorder=7)
-    ax.add_patch(ring_outer)
-    ax.add_patch(ring_inner)
+    rings: dict[int, tuple[Any, Any]] = {}
+    for body_id in bodies:
+        if not has_rings(body_id):
+            continue
+        outer = Ellipse((0.0, 0.0), 1.0, 0.4, angle=-18.0, fill=False,
+                        edgecolor=RING_COLOR, linewidth=1.9, alpha=0.75,
+                        zorder=7)
+        inner = Ellipse((0.0, 0.0), 0.7, 0.26, angle=-18.0, fill=False,
+                        edgecolor=RING_COLOR, linewidth=1.0, alpha=0.45,
+                        zorder=7)
+        ax.add_patch(outer)
+        ax.add_patch(inner)
+        rings[body_id] = (outer, inner)
+    ring_artists = [a for pair in rings.values() for a in pair]
     trail_glow, = ax.plot([], [], color="#00E5FF", alpha=0.10,
                           linewidth=7.0, solid_capstyle="round", zorder=9)
     trail_bands = [ax.plot([], [], color=c, alpha=a, linewidth=w,
                            solid_capstyle="round", zorder=10)[0]
                    for c, a, w in _BANDS]
-    pool = SparkPool(36, seed=seed + 3)
+    pool = SparkPool(anim.spark_capacity, seed=seed + 3)
     pxy, psize, palpha = pool.render()
     spark_sc = ax.scatter(pxy[:, 0], pxy[:, 1], s=psize,
                           color=(0.55, 0.95, 1.0), alpha=palpha,
@@ -459,10 +525,20 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
     craft_panels = LineCollection([], colors=[(0.25, 0.85, 1.0, 0.95)],
                                   linewidths=2.4, zorder=12)
     ax.add_collection(craft_panels)
-    text_labels = {
-        b: ax.text(0.0, 0.0, _NAMES[b], color=BODY_STYLE[b][0],
-                   fontsize=7.0, fontweight="bold", alpha=0.85, zorder=14)
-        for b in _LABELLED}
+    label_texts = {
+        b: ax.text(0.0, 0.0, name_ru(b).upper(),
+                   color=body_core_color(b), fontsize=_LABEL_FS,
+                   fontweight="bold", alpha=0.9, zorder=14,
+                   bbox=dict(boxstyle="round,pad=0.2",
+                             facecolor="#050B16", edgecolor="none",
+                             alpha=0.72))
+        for b in labelled}
+    label_leaders = LineCollection([], linewidths=0.7, zorder=13)
+    ax.add_collection(label_leaders)
+    placer = LabelPlacer(ax, _LABEL_FS, "DejaVu Sans")
+    placer.measure([name_ru(b).upper() for b in labelled])
+    label_plan: dict[int, LabelPlacement] = {}
+    leader_bodies: list[int] = []
     encounter_ring = Circle((0.0, 0.0), 1.0, fill=False,
                             edgecolor=HUD_WARN, linewidth=1.3,
                             alpha=0.0, zorder=14)
@@ -470,60 +546,62 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
     encounter_text = ax.text(0.0, 0.0, "", color=HUD_WARN, fontsize=8.0,
                              fontweight="bold", alpha=0.0, zorder=15)
     # Табло телеметрии
-    hs = _HUD_SCALE
-    hud_bottom = _HUD_Y - _HUD_H
+    hs = hud.scale
+    hud_bottom = hud.y - hud.height * hs
+    pad = hud.pad * hs
     round_box = (f"round,pad={0.004 * hs:.5f},"
                  f"rounding_size={0.012 * hs:.5f}")
     m_aspect = 1.0 / max(aspect, 1e-6)
     ax.add_patch(FancyBboxPatch(
-        (_HUD_X, hud_bottom), _HUD_W, _HUD_H, transform=ax.transAxes,
-        boxstyle=round_box, mutation_aspect=m_aspect,
-        facecolor="#050B16", edgecolor=_HUD_EDGE,
+        (hud.x, hud_bottom), hud.width * hs, hud.height * hs,
+        transform=ax.transAxes, boxstyle=round_box,
+        mutation_aspect=m_aspect, facecolor="#050B16", edgecolor=hud.edge,
         linewidth=max(0.7, 1.1 * hs), alpha=0.88, zorder=20,
         clip_on=False))
-    hud_stripe = Rectangle((_HUD_X + 0.006 * hs, hud_bottom + 0.014 * hs),
-                           0.0035 * hs, _HUD_H - 0.028 * hs,
+    hud_stripe = Rectangle((hud.x + 0.006 * hs, hud_bottom + 0.014 * hs),
+                           0.0035 * hs, hud.height * hs - 0.028 * hs,
                            transform=ax.transAxes, facecolor=HUD_ACCENT,
                            edgecolor="none", zorder=21, clip_on=False)
     ax.add_patch(hud_stripe)
-    ax.text(_HUD_X + _HUD_PAD, _HUD_Y - 0.026 * hs, "ТЕЛЕМЕТРИЯ",
+    ax.text(hud.x + pad, hud.y - 0.026 * hs, "ТЕЛЕМЕТРИЯ",
             transform=ax.transAxes, color=HUD_ACCENT,
-            fontsize=_HUD_TITLE_FS, fontweight="bold",
+            fontsize=hud.title_font * hs, fontweight="bold",
             family="DejaVu Sans Mono", va="center", ha="left", zorder=22)
     ax.add_line(plt.Line2D(
-        [_HUD_X + _HUD_PAD, _HUD_X + _HUD_W - 0.018 * hs],
-        [_HUD_Y - 0.046 * hs, _HUD_Y - 0.046 * hs],
-        transform=ax.transAxes, color=_HUD_EDGE,
+        [hud.x + pad, hud.x + hud.width * hs - 0.018 * hs],
+        [hud.y - 0.046 * hs, hud.y - 0.046 * hs],
+        transform=ax.transAxes, color=hud.edge,
         linewidth=max(0.6, 0.9 * hs), zorder=22))
-    ax.text(_HUD_X + _HUD_PAD, _HUD_Y - 0.058 * hs,
-            "\n".join(_HUD_ROWS), transform=ax.transAxes, color=HUD_DIM,
-            fontsize=_HUD_FS, family="DejaVu Sans Mono", va="top",
-            ha="left", linespacing=_HUD_LS, zorder=22)
+    hud_rows = ("ДЕНЬ", f"ДО {tgt_up}", "СКОРОСТЬ", "МАСШТАБ", "ОБЗОР")
+    ax.text(hud.x + pad, hud.y - 0.058 * hs, "\n".join(hud_rows),
+            transform=ax.transAxes, color=HUD_DIM,
+            fontsize=hud.font * hs, family="DejaVu Sans Mono", va="top",
+            ha="left", linespacing=hud.linespacing, zorder=22)
     hud_values = ax.text(
-        _HUD_X + _HUD_VAL_X, _HUD_Y - 0.058 * hs, "",
-        transform=ax.transAxes, color=HUD_TEXT, fontsize=_HUD_FS,
+        hud.x + hud.value_x * hs, hud.y - 0.058 * hs, "",
+        transform=ax.transAxes, color=HUD_TEXT, fontsize=hud.font * hs,
         fontweight="bold", family="DejaVu Sans Mono", va="top",
-        ha="right", linespacing=_HUD_LS, zorder=22)
+        ha="right", linespacing=hud.linespacing, zorder=22)
     hud_units = ax.text(
-        _HUD_X + _HUD_UNIT_X, _HUD_Y - 0.058 * hs, "",
-        transform=ax.transAxes, color=_HUD_UNIT, fontsize=_HUD_FS,
-        family="DejaVu Sans Mono", va="top", ha="left",
-        linespacing=_HUD_LS, zorder=22)
+        hud.x + hud.unit_x * hs, hud.y - 0.058 * hs, "",
+        transform=ax.transAxes, color=hud.unit_color,
+        fontsize=hud.font * hs, family="DejaVu Sans Mono", va="top",
+        ha="left", linespacing=hud.linespacing, zorder=22)
     hud_badge = FancyBboxPatch(
-        (_HUD_X + 0.018 * hs, hud_bottom + 0.048 * hs),
-        _HUD_W - 0.036 * hs, 0.032 * hs, transform=ax.transAxes,
+        (hud.x + 0.018 * hs, hud_bottom + 0.048 * hs),
+        hud.width * hs - 0.036 * hs, 0.032 * hs, transform=ax.transAxes,
         boxstyle=round_box, mutation_aspect=m_aspect,
         facecolor="#0A2233", edgecolor=HUD_ACCENT,
         linewidth=max(0.7, 1.0 * hs), zorder=21, clip_on=False)
     ax.add_patch(hud_badge)
     hud_phase = ax.text(
-        _HUD_X + _HUD_W / 2.0, hud_bottom + 0.064 * hs, "",
+        hud.x + hud.width * hs / 2.0, hud_bottom + 0.064 * hs, "",
         transform=ax.transAxes, color=HUD_ACCENT,
-        fontsize=_HUD_PHASE_FS, fontweight="bold",
+        fontsize=hud.phase_font * hs, fontweight="bold",
         family="DejaVu Sans Mono", va="center", ha="center", zorder=22)
     hud_footer = ax.text(
-        _HUD_X + _HUD_PAD, hud_bottom + 0.022 * hs, "",
-        transform=ax.transAxes, color=HUD_DIM, fontsize=_HUD_FOOT_FS,
+        hud.x + pad, hud_bottom + 0.022 * hs, "", transform=ax.transAxes,
+        color=HUD_DIM, fontsize=hud.foot_font * hs,
         family="DejaVu Sans Mono", va="center", ha="left", zorder=22)
     # Нижняя панель
     ax.add_patch(Rectangle((0.02, 0.020), 0.96, 0.009,
@@ -541,7 +619,7 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
                    fontsize=6.8, family="DejaVu Sans Mono", va="bottom",
                    zorder=20)
     buttons: dict[str, Any] = {}
-    for x, (key, cap, mode, _) in zip(_BTN_X, _PRESETS):
+    for x, (key, cap, mode, _) in zip(anim.button_x, presets):
         buttons[mode] = ax.text(
             x, 0.108, f"{key} {cap}", transform=ax.transAxes,
             fontsize=7.2, family="DejaVu Sans Mono", ha="left",
@@ -549,13 +627,13 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
             bbox=dict(boxstyle="round,pad=0.34", facecolor="#071523",
                       edgecolor="#2A5A7A", linewidth=0.9))
     buttons["follow"] = ax.text(
-        _BTN_X[5], 0.108, "F СЛЕДИТЬ", transform=ax.transAxes,
+        anim.button_x[5], 0.108, "F СЛЕДИТЬ", transform=ax.transAxes,
         fontsize=7.2, family="DejaVu Sans Mono", ha="left", va="center",
         zorder=23, picker=True,
         bbox=dict(boxstyle="round,pad=0.34", facecolor="#071523",
                   edgecolor="#2A5A7A", linewidth=0.9))
     btn_auto = ax.text(
-        _BTN_AUTO_X, 0.108, "A АВТОПАУЗА", transform=ax.transAxes,
+        anim.autopause_x, 0.108, "A АВТОПАУЗА", transform=ax.transAxes,
         fontsize=7.2, family="DejaVu Sans Mono", ha="left", va="center",
         zorder=23, picker=True,
         bbox=dict(boxstyle="round,pad=0.34", facecolor="#071523",
@@ -568,13 +646,14 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
                          va="bottom", family="DejaVu Sans Mono",
                          zorder=23)
     legend_items: list[tuple[Any, str]] = []
-    for b in _LABELLED:
-        core, glow, _ = BODY_STYLE[b]
+    for b in labelled:
+        core = body_core_color(b)
         legend_items.append((
             plt.Line2D([0], [0], marker="o", color="none",
-                       markerfacecolor=core, markeredgecolor=glow,
+                       markerfacecolor=core,
+                       markeredgecolor=body_glow_color(b),
                        markeredgewidth=1.3, markersize=8,
-                       label=_LEGEND_NAMES[b]), core))
+                       label=name_ru(b)), core))
     legend_items.append((
         plt.Line2D([0], [0], marker="^", color="none",
                    markerfacecolor="#EAFBFF", markeredgecolor=HUD_ACCENT,
@@ -599,18 +678,17 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
                          (trail_glow, trail),
                          *[(band, trail) for band in trail_bands]):
         artist.set_visible(flag)
-    for text in text_labels.values():
+    for text in label_texts.values():
         text.set_visible(labels)
-    modes = ("overview", "inner", "saturn", "titan", "follow", "free")
+    label_leaders.set_visible(labels)
     state = {"frame": 0, "phase": 0.0, "paused": False, "tick": 0,
-             "rate": float(np.clip(speed, _RATE_MIN, _RATE_MAX)),
-             "last": -1, "trail": trail, "glow": glow,
-             "sparks": sparks, "autopause": bool(autopause),
-             "mode": view if view in modes else "overview"}
+             "rate": float(np.clip(speed, anim.rate_min, anim.rate_max)),
+             "last": -1, "trail": trail, "glow": glow, "labels": labels,
+             "sparks": sparks, "autopause": bool(autopause), "mode": view}
     clock = {"t": time.perf_counter(), "fps": 0.0}
     drag = {"on": False, "x": 0.0, "y": 0.0, "cx": 0.0, "cy": 0.0,
             "inv": None}
-    
+
     def style_buttons() -> None:
         """
         Подсвечивает активный пресет, следование и автопаузу
@@ -632,16 +710,14 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         """
         Переключает режим камеры
         Args:
-            mode: overview, inner, saturn, titan, follow или free
+            mode: overview, inner, primary, target, follow или free
         Returns:
             None
         """
         state["mode"] = mode
-        for _, _, name, half in _PRESETS:
-            if name == mode and half is not None:
+        for _, _, name, half in presets:
+            if name == mode:
                 target["h"] = half
-        if mode == "overview":
-            target["h"] = sys_limit
         style_buttons()
 
     def seek(frame: int, pause: bool = True) -> None:
@@ -658,6 +734,46 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         state["phase"] = float(idx)
         if pause:
             state["paused"] = True
+
+    def relayout() -> None:
+        """
+        Раскладывает подписи по текущему кадру и замораживает смещения.
+        Вызывается один раз при инициализации и по клавише P. Покадрово
+        не вызывается: иначе выбор направления менялся бы от кадра к
+        кадру и подписи мельтешили бы вокруг тел
+        Returns:
+            None
+        """
+        if not labelled:
+            return
+        frame = state["frame"]
+        apt = _au_per_point(ax, fig)
+        pos = np.array([tracks[b][frame] for b in bodies])[:, :2]
+        sizes = _marker_sizes(radii_arr, base_sizes, apt, anim.size_cap)
+        head = sc[frame, :2]
+        requests = [
+            LabelRequest(b, (float(pos[index[b], 0]),
+                             float(pos[index[b], 1])),
+                         name_ru(b).upper(), ranks[b])
+            for b in labelled]
+        obstacles = [((float(pos[k, 0]), float(pos[k, 1])),
+                      float(np.sqrt(sizes[k] / np.pi)))
+                     for k in range(len(bodies))]
+        obstacles.append(((float(head[0]), float(head[1])),
+                          cur["h"] * anim.craft_scale / max(apt, 1e-18)))
+        plan = placer.place(requests, obstacles)
+        fallback = (_LABEL_FS, _LABEL_FS)
+        leader_bodies.clear()
+        for body_id, text in label_texts.items():
+            place = plan.get(body_id)
+            if place is None:
+                place = LabelPlacement(body_id, fallback, "left",
+                                       "bottom", False)
+            label_plan[body_id] = place
+            text.set_ha(place.ha)
+            text.set_va(place.va)
+            if place.leader:
+                leader_bodies.append(body_id)
 
     def apply_view() -> None:
         """
@@ -708,23 +824,26 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         state["last"] = frame
         state["tick"] += 1
         tick = state["tick"]
-        pos = np.array([tracks[b][frame] for b in _BODIES])[:, :2]
+        pos = np.array([tracks[b][frame] for b in bodies])[:, :2]
         head = sc[frame, :2]
         mode = state["mode"]
         if mode == "follow":
             target["cx"], target["cy"] = head
-            target["h"] = float(np.clip(dist_au[frame] / 6.0,
-                                        6.0e-5, sys_limit * 0.5))
-        elif mode == "saturn":
-            target["cx"], target["cy"] = pos[idx_sat]
-        elif mode == "titan":
-            target["cx"], target["cy"] = pos[idx_titan]
+            target["h"] = float(np.clip(
+                dist_au[frame] / views.follow_distance_divisor,
+                follow_min, follow_max))
+        elif mode == "primary":
+            centre = (pos[idx_primary] if idx_primary is not None
+                      else np.zeros(2))
+            target["cx"], target["cy"] = centre
+        elif mode == "target":
+            target["cx"], target["cy"] = pos[idx_target]
         elif mode in ("inner", "overview"):
             target["cx"], target["cy"] = 0.0, 0.0
         box = ax.bbox
         aspect = float(box.width) / max(float(box.height), 1.0)
         for key in ("cx", "cy", "h"):
-            cur[key] += (target[key] - cur[key]) * 0.30
+            cur[key] += (target[key] - cur[key]) * views.damping
         if (abs(target["h"] - cur["h"]) < cur["h"] * 2e-3
                 and abs(target["cx"] - cur["cx"]) < cur["h"] * 2e-3
                 and abs(target["cy"] - cur["cy"]) < cur["h"] * 2e-3):
@@ -737,44 +856,41 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
             apply_view()
         vh = cur["h"]
         apt = _au_per_point(ax, fig)
-        sizes = []
-        for body_id, fallback in zip(_BODIES, base_sizes):
-            radius_pt = radii_au[body_id] / max(apt, 1e-18)
-            sizes.append(float(np.clip(np.pi * radius_pt ** 2,
-                                       fallback * 0.35, _SIZE_CAP)))
-        sizes = np.array(sizes)
+        sizes = _marker_sizes(radii_arr, base_sizes, apt, anim.size_cap)
         r_data = np.sqrt(sizes / np.pi) * apt
         if tw_n:
             pulse = 0.55 + 0.45 * np.sin(tw_phase + tick * 0.21)
             twinkle_sc.set_alpha(tw_alpha * pulse)
         planet_glow.set_offsets(pos)
-        planet_glow.set_sizes(np.minimum(sizes * 4.0, _GLOW_CAP))
+        planet_glow.set_sizes(np.minimum(sizes * 4.0, anim.glow_cap))
         planet_core.set_offsets(pos)
         planet_core.set_sizes(sizes)
         planet_spec.set_sizes(sizes * 0.2)
         norms = np.maximum(np.linalg.norm(pos, axis=1), 1e-18)
         planet_spec.set_offsets(
             pos - (pos / norms[:, None]) * (r_data * 0.42)[:, None])
-        r_sat = float(r_data[idx_sat])
-        ring_outer.set_center(pos[idx_sat])
-        ring_outer.set_width(r_sat * 5.6)
-        ring_outer.set_height(r_sat * 2.0)
-        ring_inner.set_center(pos[idx_sat])
-        ring_inner.set_width(r_sat * 3.7)
-        ring_inner.set_height(r_sat * 1.3)
+        for body_id, (outer, inner) in rings.items():
+            k = index[body_id]
+            radius = float(r_data[k])
+            outer.set_center(pos[k])
+            outer.set_width(radius * 5.6)
+            outer.set_height(radius * 2.0)
+            inner.set_center(pos[k])
+            inner.set_width(radius * 3.7)
+            inner.set_height(radius * 1.3)
         delta = head - sc[max(frame - 1, 0), :2]
         heading = (float(np.arctan2(delta[1], delta[0]))
                    if np.linalg.norm(delta) > 1e-15 else 0.0)
         cos_h, sin_h = np.cos(heading), np.sin(heading)
         rot = np.array([[cos_h, -sin_h], [sin_h, cos_h]])
-        craft_scale = vh * 0.018
+        craft_scale = vh * anim.craft_scale
         if state["trail"] and frame > 1:
-            win = sc[max(0, frame - _TRAIL_WINDOW):frame + 1, :2]
-            trail_glow.set_data(win[:, 0], win[:, 1])
-            edges = np.linspace(0, len(win) - 1,
+            win_pts = sc[max(0, frame - anim.trail_window):frame + 1, :2]
+            trail_glow.set_data(win_pts[:, 0], win_pts[:, 1])
+            edges = np.linspace(0, len(win_pts) - 1,
                                 len(_BANDS) + 1).astype(int)
             for band, a, b in zip(trail_bands, edges[:-1], edges[1:]):
-                seg = win[a:b + 1]
+                seg = win_pts[a:b + 1]
                 band.set_data(seg[:, 0], seg[:, 1])
         if state["sparks"]:
             if moved:
@@ -790,22 +906,34 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         craft_panels.set_segments(
             list((_PANELS * craft_scale) @ rot.T + head))
         craft_halo.set_offsets(np.vstack([head, head]))
-        if labels:
-            for body_id, text in text_labels.items():
-                k = _BODIES.index(body_id)
-                off = r_data[k] + 9.0 * apt
-                text.set_position((pos[k, 0] + off, pos[k, 1] + off))
+        # Смещения подписей заморожены: только параллельный перенос
+        if state["labels"] and label_plan:
+            for body_id, text in label_texts.items():
+                place = label_plan[body_id]
+                tip = pos[index[body_id]] + np.asarray(place.offset) * apt
+                text.set_position((float(tip[0]), float(tip[1])))
+            segments: list[np.ndarray] = []
+            seg_colors: list[Any] = []
+            for body_id in leader_bodies:
+                anchor = pos[index[body_id]]
+                tip = anchor + np.asarray(label_plan[body_id].offset) * apt
+                segments.append(np.array([anchor, tip]))
+                seg_colors.append((*to_rgb(body_core_color(body_id)), 0.5))
+            label_leaders.set_segments(segments)
+            if seg_colors:
+                label_leaders.set_color(seg_colors)
         at_ca = frame == idx_ca
-        near = dist_km[frame] < 2.0e6
-        titan = pos[idx_titan]
+        near = dist_km[frame] < near_km
+        tgt_pos = pos[idx_target]
         if near:
             beat = 0.5 + 0.5 * np.sin(tick * 0.35)
-            encounter_ring.set_center(titan)
+            encounter_ring.set_center(tgt_pos)
             encounter_ring.set_radius(
-                max(r_data[idx_titan] * 2.4, vh * 0.05) * (1.0 + 0.12 * beat))
+                max(r_data[idx_target] * 2.4, vh * 0.05)
+                * (1.0 + 0.12 * beat))
             encounter_ring.set_alpha(0.35 + 0.45 * beat)
-            encounter_text.set_position((titan[0] + vh * 0.10,
-                                         titan[1] - vh * 0.14))
+            encounter_text.set_position((tgt_pos[0] + vh * 0.10,
+                                         tgt_pos[1] - vh * 0.14))
             title = "МАКС. СБЛИЖЕНИЕ" if at_ca else "СБЛИЖЕНИЕ"
             encounter_text.set_text(
                 f"{title}\n{_group(dist_km[frame])} км")
@@ -818,7 +946,7 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         scale_line.set_data([0.965 - frac, 0.965], [0.140, 0.140])
         scale_text.set_text(_fmt_au(span))
         d_val, d_unit = _dist_parts(dist_km[frame])
-        z_val, z_unit = _zoom_parts(sys_limit / vh)
+        z_val, z_unit = _zoom_parts(overview / vh)
         w_val, w_unit = _span_parts(2.0 * vh)
         hud_values.set_text("\n".join([
             f"{days[frame]:.2f}", d_val, f"{speed_kms[frame]:.2f}",
@@ -826,7 +954,7 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         hud_units.set_text("\n".join([
             "сут", d_unit, "км/с", z_unit, w_unit]))
         if at_ca and state["paused"]:
-            phase, tone, fill = "МАКС. СБЛИЖЕНИЕ · ПАУЗА", HUD_WARN, "#3A2708"
+            phase, tone, fill = "МАКС. СБЛИЖЕНИЕ - ПАУЗА", HUD_WARN, "#3A2708"
         elif near:
             phase, tone, fill = "СБЛИЖЕНИЕ", HUD_WARN, "#2A1E08"
         else:
@@ -837,25 +965,25 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         hud_badge.set_edgecolor(tone)
         hud_stripe.set_facecolor(tone)
         hud_footer.set_text(
-            f"КАДР {frame + 1}/{total} · {days[frame] / 365.25:.2f} г "
-            f"· {clock['fps']:.0f} FPS")
+            f"КАДР {frame + 1}/{total} - {days[frame] / 365.25:.2f} г "
+            f"- {clock['fps']:.0f} FPS")
         bar_fill.set_width(0.96 * (frame + 1) / total)
         bar_fill.set_facecolor(HUD_WARN if near else HUD_ACCENT)
         rate = "ПАУЗА" if state["paused"] else f"x{state['rate']:g}"
         auto = "вкл" if state["autopause"] else "выкл"
         hint.set_text(
-            "колесо – зум к курсору · перетаскивание – панорама · "
-            "1-4 виды · F следить · 0 сброс\n"
-            f"ПРОБЕЛ пауза · R заново · ←/→ кадр · +/- {rate} · "
-            f"A автопауза:{auto} · T хвост · G свечение · S PNG"
-        )
+            "колесо - зум к курсору - перетаскивание - панорама - "
+            "1-4 виды - F следить - 0 сброс\n"
+            f"ПРОБЕЛ пауза - R заново - <-/-> кадр - +/- {rate} - "
+            f"A автопауза:{auto} - T хвост - G свечение - L подписи - "
+            "P разложить - S PNG")
         return [twinkle_sc, planet_glow, planet_core, planet_spec,
-                ring_outer, ring_inner, trail_glow, *trail_bands,
-                spark_sc, craft_body, craft_panels, craft_halo,
-                hud_stripe, hud_values, hud_units, hud_badge, hud_phase,
-                hud_footer, bar_fill, hint, encounter_ring,
-                encounter_text, scale_line, scale_text, btn_auto,
-                *buttons.values(), *text_labels.values()]
+                *ring_artists, trail_glow, *trail_bands, spark_sc,
+                craft_body, craft_panels, craft_halo, hud_stripe,
+                hud_values, hud_units, hud_badge, hud_phase, hud_footer,
+                bar_fill, hint, encounter_ring, encounter_text,
+                scale_line, scale_text, btn_auto, label_leaders,
+                *buttons.values(), *label_texts.values()]
 
     def on_scroll(event: Any) -> None:
         """
@@ -867,8 +995,8 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         """
         if event.inaxes is not ax or event.xdata is None:
             return
-        factor = 0.80 if event.button == "up" else 1.25
-        new_h = float(np.clip(target["h"] * factor, _VMIN, vmax))
+        factor = views.wheel_in if event.button == "up" else views.wheel_out
+        new_h = float(np.clip(target["h"] * factor, vmin, vmax))
         ratio = new_h / target["h"]
         target["cx"] = event.xdata + (target["cx"] - event.xdata) * ratio
         target["cy"] = event.ydata + (target["cy"] - event.ydata) * ratio
@@ -890,7 +1018,7 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         if event.xdata is None or event.ydata is None:
             return
         _, fy = ax.transAxes.inverted().transform((event.x, event.y))
-        if fy < _UI_BAND:
+        if fy < anim.ui_band:
             return
         drag.update(on=True, x=event.xdata, y=event.ydata,
                     cx=target["cx"], cy=target["cy"],
@@ -909,9 +1037,9 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         """
         if not drag["on"] or event.x is None or event.y is None:
             return
-        now = drag["inv"].transform((event.x, event.y))
-        target["cx"] = drag["cx"] - (now[0] - drag["x"])
-        target["cy"] = drag["cy"] - (now[1] - drag["y"])
+        now_xy = drag["inv"].transform((event.x, event.y))
+        target["cx"] = drag["cx"] - (now_xy[0] - drag["x"])
+        target["cy"] = drag["cy"] - (now_xy[1] - drag["y"])
 
     def on_release(event: Any) -> None:
         """
@@ -949,7 +1077,7 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
             None
         """
         key = (event.key or "").lower()
-        preset = {k: m for k, _, m, _ in _PRESETS}
+        preset = {k: m for k, _, m, _ in presets}
         if key in preset:
             set_mode(preset[key])
         elif key == "f":
@@ -968,9 +1096,9 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
         elif key == "left":
             seek(state["frame"] - 1)
         elif key in ("+", "="):
-            state["rate"] = min(state["rate"] * 2.0, _RATE_MAX)
+            state["rate"] = min(state["rate"] * 2.0, anim.rate_max)
         elif key in ("-", "_"):
-            state["rate"] = max(state["rate"] / 2.0, _RATE_MIN)
+            state["rate"] = max(state["rate"] / 2.0, anim.rate_min)
         elif key == "t":
             state["trail"] = not state["trail"]
             for artist in (trail_glow, *trail_bands):
@@ -979,6 +1107,13 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
             state["glow"] = not state["glow"]
             planet_glow.set_visible(state["glow"])
             craft_halo.set_visible(state["glow"])
+        elif key == "l":
+            state["labels"] = not state["labels"]
+            label_leaders.set_visible(state["labels"])
+            for text in label_texts.values():
+                text.set_visible(state["labels"])
+        elif key == "p":
+            relayout()
         elif key == "s":
             out = Path("images") / f"frame_{state['frame']:04d}.png"
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -1012,10 +1147,12 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
                 state["phase"] = phase
                 state["frame"] = nxt
             yield state["frame"]
-    
+
     set_mode(state["mode"])
     cur.update(target)
     apply_view()
+    fig.canvas.draw()
+    relayout()
     if save_path is not None:
         ani = FuncAnimation(fig, update, frames=range(total),
                             interval=interval_ms, blit=False, repeat=False)
@@ -1036,9 +1173,10 @@ def animate(scene: Scene, n_frames: int = 1800, interval_ms: int = 40,
     fig.canvas.mpl_connect("pick_event", on_pick)
     print(f"Анимация: {total} кадров, ~{total * interval_ms / 1000:.0f} с, "
           f"темп x{state['rate']:g}, blit={use_blit}")
+    print(f"Тел на сцене: {len(bodies)}, подписей: {len(label_texts)}, "
+          f"колец: {len(rings)}, выносок: {len(leader_bodies)}")
     print(f"Автопауза на кадре {idx_ca + 1}: сближение "
           f"{_group(dist_km[idx_ca])} км, день {days[idx_ca]:.2f}")
-    print("Зум: колесо · панорама: перетаскивание · 1-4 виды · "
-          "F следить · A автопауза · +/- темп")
+    print("Подписи разложены однократно; P - переразложить по текущему кадру")
     plt.show()
     return ani
