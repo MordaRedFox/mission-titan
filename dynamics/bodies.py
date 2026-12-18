@@ -11,7 +11,7 @@ from typing import Sequence
 import numpy as np
 import spiceypy as spice
 from spiceypy.utils.exceptions import SpiceyError
-from .catalog import BodySpec, spec
+from core.catalog import BodySpec, spec
 from .kernels import bodvrd
 
 

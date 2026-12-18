@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import Any
 import numpy as np
 import spiceypy as spice
+from core.config import MissionConfig
 from targeting.bplane import aim_offset
 from targeting.corrector import RendezvousCorrector
 from . import kernels, lambert
 from .bodies import Body, build_catalog, find
-from .config import MissionConfig
 from .departure import Departure, lunar_departure
 from .ephemeris import ChebyshevEphemeris, SpiceEphemeris, load_or_build
 from .gravity import NBodyField

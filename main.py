@@ -10,8 +10,8 @@ import logging
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
-from dynamics.catalog import name_ru
-from dynamics.config import DEFAULT_CONFIG_FILE, load_config
+from core.catalog import name_ru
+from core.config import DEFAULT_CONFIG_FILE, load_config
 from dynamics.mission import run
 
 
