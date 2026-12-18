@@ -30,10 +30,13 @@ class Body:
         color: Цвет ядра для темной темы
         j2: Коэффициент J2 (0.0 - точечная масса)
         pole: Единичный вектор полюса в J2000 либо None
-        name_ru: Русское имя для подписей и отчетов
+        name_ru: Русское имя в именительном падеже
         glow: Цвет свечения для темной темы
         print_color: Цвет для светлой темы
         marker: Базовая площадь маркера, пункты^2
+        name_ru_gen: Русское имя в родительном падеже
+        parent_id: NAIF ID центрального тела обращения
+        has_rings: Рисовать ли кольца вокруг тела
     Returns:
         None
     """
@@ -49,6 +52,9 @@ class Body:
     glow: str = ""
     print_color: str = ""
     marker: float = 60.0
+    name_ru_gen: str = ""
+    parent_id: int | None = None
+    has_rings: bool = False
 
 
 def _lookup(entry: BodySpec, item: str, maxn: int) -> list[float] | None:
@@ -71,7 +77,7 @@ def _pole(frame: str | None, et_ref: float) -> np.ndarray | None:
     """
     Возвращает единичный вектор полюса тела в J2000.
     Ориентация берется на опорную эпоху: прецессия полюсов планет за
-    время миссии пренебрежимо мала для члена J2
+    время миссии пренебрежимо мала для члена J2.
     Args:
         frame: Имя телофиксированной системы либо None
         et_ref: Опорная эпоха TDB, с
@@ -115,7 +121,8 @@ def build_catalog(ids: Sequence[int], et_ref: float,
             naif_id=entry.naif_id, name=entry.name, gm=gm, radius=radius,
             color=entry.color, j2=j2, pole=pole, name_ru=entry.name_ru,
             glow=entry.glow, print_color=entry.print_color,
-            marker=entry.marker,
+            marker=entry.marker, name_ru_gen=entry.name_ru_gen,
+            parent_id=entry.parent_id, has_rings=entry.has_rings,
         ))
     return tuple(catalog)
 

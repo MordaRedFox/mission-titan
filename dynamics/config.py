@@ -1,18 +1,22 @@
 """
-Конфигурация миссии: схема, загрузка YAML и валидация.
-Внутренний контракт плоский: СИ и радианы. Вложенный YAML с километрами
-и градусами разбирается загрузчиком, который единственной точкой знает
-про единицы. Данных конкретной миссии модуль не содержит: обязательные
-поля приходят из файла
+Конфигурация миссии и визуализации: схема, загрузка YAML, валидация.
+Внутренний контракт расчета плоский: СИ и радианы. Вложенный YAML с
+километрами и градусами разбирается загрузчиком, который единственной
+точкой знает про единицы.
+Визуализация читается отдельным загрузчиком из того же файла: раздел
+visualization описывается деревом dataclasses с умолчаниями, поэтому
+в YAML можно переопределить подмножество полей
 """
 
 import difflib
 import json
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Any, Literal
+from types import UnionType
+from typing import (Any, Literal, Union, get_args, get_origin,
+                    get_type_hints, Sequence)
 import yaml
-from .catalog import REFERENCE, default_model_ids
+from .catalog import REFERENCE, SUN_ID, default_model_ids
 
 
 DEFAULT_CONFIG_FILE: Path = Path("mission.yaml")
@@ -40,8 +44,15 @@ _PATHS_KEYS: frozenset[str] = frozenset({
     "kernel_dir", "cache_dir", "output_file", "report_file",
 })
 _SECTIONS: frozenset[str] = frozenset({
-    "mission", "model", "numerics", "paths",
+    "mission", "model", "numerics", "paths", "visualization",
 })
+THEME_NAMES: tuple[str, ...] = ("science", "cosmic")
+VIEW_NAMES: tuple[str, ...] = (
+    "overview", "inner", "primary", "target", "follow", "free",
+)
+
+
+# Расчет
 
 
 @dataclass(frozen=True)
@@ -131,7 +142,7 @@ class MissionConfig:
     @classmethod
     def from_yaml(cls, path: Path = DEFAULT_CONFIG_FILE) -> "MissionConfig":
         """
-        Загружает конфигурацию из YAML
+        Загружает конфигурацию расчета из YAML
         Args:
             path: Путь к YAML-файлу
         Returns:
@@ -178,6 +189,409 @@ class MissionConfig:
         """
         raw = json.loads(Path(path).read_text("utf-8"))
         return cls.from_dict(raw)
+
+
+# Визуализация
+
+
+@dataclass(frozen=True)
+class DisplayConfig:
+    """
+    Выбор отображаемых тел
+    Args:
+        bodies: NAIF ID рисуемых тел; None - все тела модели кроме Солнца
+        labels: NAIF ID подписываемых тел; None - планеты и роли миссии
+        orbits: NAIF ID тел с рисуемой орбитой; None - тела вокруг Солнца
+        include_sun: Рисовать ли Солнце отдельными слоями свечения
+    Returns:
+        None
+    """
+
+    bodies: tuple[int, ...] | None = None
+    labels: tuple[int, ...] | None = None
+    orbits: tuple[int, ...] | None = None
+    include_sun: bool = True
+
+
+@dataclass(frozen=True)
+class ViewsConfig:
+    """
+    Множители масштабов камеры
+    Args:
+        overview_margin: Полувысота обзора в долях максимального |r_КА|
+        inner_au: Полувысота вида внутренней системы, а.е.
+        primary_orbit_factor: Полувысота системного вида в радиусах орбиты
+            цели вокруг ее центрального тела
+        primary_max_fraction: Потолок системного вида в долях обзора
+        target_radius_factor: Полувысота вида цели в радиусах цели
+        zoom_min_radius_factor: Минимальная полувысота зума в радиусах цели
+        zoom_max_factor: Максимальная полувысота зума в долях обзора
+        follow_distance_divisor: Делитель расстояния до цели при следовании
+        follow_min_radius_factor: Нижний предел следования в радиусах цели
+        follow_max_fraction: Верхний предел следования в долях обзора
+        damping: Коэффициент демпфирования камеры за кадр
+        wheel_in: Множитель полувысоты при прокрутке вверх
+        wheel_out: Множитель полувысоты при прокрутке вниз
+    Returns:
+        None
+    """
+
+    overview_margin: float = 1.20
+    inner_au: float = 2.0
+    primary_orbit_factor: float = 17.0
+    primary_max_fraction: float = 0.9
+    target_radius_factor: float = 14.0
+    zoom_min_radius_factor: float = 1.5
+    zoom_max_factor: float = 3.0
+    follow_distance_divisor: float = 6.0
+    follow_min_radius_factor: float = 3.5
+    follow_max_fraction: float = 0.5
+    damping: float = 0.30
+    wheel_in: float = 0.80
+    wheel_out: float = 1.25
+
+
+@dataclass(frozen=True)
+class WindowsConfig:
+    """
+    Временные окна в масштабах пролета.
+    Масштаб пролета tau = r_peri / v_rel вычисляется из траектории.
+    Все окна - множители tau, поэтому переносятся на любую миссию
+    Args:
+        approach_tau: Полуширина окна подхода в tau
+        flyby_tau: Полуширина окна пролета в tau
+        speed_zoom_tau: Полуширина врезки скорости в tau
+        system_zoom_tau: Полуширина системного окна в tau
+        near_radius_factor: Порог близости к цели в радиусах цели
+    Returns:
+        None
+    """
+
+    approach_tau: float = 1000.0
+    flyby_tau: float = 16.0
+    speed_zoom_tau: float = 1600.0
+    system_zoom_tau: float = 2600.0
+    near_radius_factor: float = 800.0
+
+
+@dataclass(frozen=True)
+class HudConfig:
+    """
+    Геометрия табло телеметрии в долях осей до масштаба
+    Args:
+        scale: Общий множитель размеров табло
+        x: Левый край табло
+        y: Верхний край табло
+        width: Базовая ширина
+        height: Базовая высота
+        font: Базовый кегль строк
+        linespacing: Межстрочный интервал строк
+        pad: Базовый внутренний отступ по горизонтали
+        value_x: Базовая правая граница колонки чисел
+        unit_x: Базовая левая граница колонки единиц
+        title_font: Базовый кегль заголовка
+        phase_font: Базовый кегль плашки фазы
+        foot_font: Базовый кегль подвала
+        edge: Цвет рамки и разделителя
+        unit_color: Цвет колонки единиц
+    Returns:
+        None
+    """
+
+    scale: float = 1.0 / 1.2
+    x: float = 0.018
+    y: float = 0.972
+    width: float = 0.250
+    height: float = 0.292
+    font: float = 8.4
+    linespacing: float = 1.70
+    pad: float = 0.020
+    value_x: float = 0.168
+    unit_x: float = 0.178
+    title_font: float = 7.8
+    phase_font: float = 7.4
+    foot_font: float = 7.0
+    edge: str = "#1E4A66"
+    unit_color: str = "#5F86A3"
+
+
+@dataclass(frozen=True)
+class AnimationConfig:
+    """
+    Параметры интерактивной анимации
+    Args:
+        frames: Общее число кадров
+        fps: Частота кадров при сохранении GIF
+        interval_ms: Интервал между кадрами, мс
+        speed: Начальный темп, кадров за такт
+        rate_min: Минимальный темп
+        rate_max: Максимальный темп
+        autopause: Останавливаться на максимальном сближении
+        blit: Использовать блиттинг
+        dpi: Разрешение фигуры
+        figsize: Размер фигуры в дюймах
+        seed: Зерно генератора фона
+        stars: Число звезд фона
+        twinkle: Число мерцающих звезд
+        nebula: Рисовать туманность
+        nebula_size: Сторона растра туманности, пиксели
+        trail: Рисовать хвост зонда
+        trail_window: Длина хвоста в кадрах
+        glow: Рисовать свечение тел
+        labels: Подписывать тела на сцене
+        sparks: Включить частицы двигателя
+        spark_capacity: Емкость пула частиц
+        craft_scale: Размер силуэта зонда в долях полувысоты кадра
+        size_cap: Потолок площади маркера тела, пункты^2
+        glow_cap: Потолок площади свечения, пункты^2
+        cruise_fraction: Доля кадров на крейсерский участок
+        approach_fraction: Доля кадров на окно подхода
+        view: Начальный вид камеры
+        ui_band: Нижняя полоса интерфейса, доля осей
+        button_x: Горизонтальные позиции кнопок видов
+        autopause_x: Горизонтальная позиция кнопки автопаузы
+        fast_stars: Число звезд в облегченном режиме
+        hud: Геометрия табло телеметрии
+    Returns:
+        None
+    """
+
+    frames: int = 1800
+    fps: int = 25
+    interval_ms: int = 40
+    speed: float = 1.0
+    rate_min: float = 0.125
+    rate_max: float = 8.0
+    autopause: bool = True
+    blit: bool = True
+    dpi: int = 90
+    figsize: tuple[float, float] = (12.0, 8.5)
+    seed: int = 11
+    stars: int = 600
+    twinkle: int = 60
+    nebula: bool = True
+    nebula_size: int = 240
+    trail: bool = True
+    trail_window: int = 90
+    glow: bool = True
+    labels: bool = True
+    sparks: bool = False
+    spark_capacity: int = 36
+    craft_scale: float = 0.018
+    size_cap: float = 40000.0
+    glow_cap: float = 60000.0
+    cruise_fraction: float = 0.45
+    approach_fraction: float = 0.25
+    view: str = "overview"
+    ui_band: float = 0.155
+    button_x: tuple[float, ...] = (
+        0.030, 0.150, 0.300, 0.415, 0.520, 0.665)
+    autopause_x: float = 0.790
+    fast_stars: int = 220
+    hud: HudConfig = HudConfig()
+
+
+@dataclass(frozen=True)
+class FigureConfig:
+    """
+    Параметры одного статического графика
+    Args:
+        figsize: Размер фигуры в дюймах
+        samples: Числа точек выборки; для графика расстояния три значения
+            (крейсер, окно сближения, хвост), для остальных одно
+        filename: Имя сохраняемого PNG
+    Returns:
+        None
+    """
+
+    figsize: tuple[float, float]
+    samples: tuple[int, ...]
+    filename: str
+
+
+@dataclass(frozen=True)
+class InfoPanelConfig:
+    """
+    Геометрия информационной плашки графиков в пунктах
+    Args:
+        pad: Внутренний отступ
+        value_x: Правая граница колонки чисел
+        unit_x: Левая граница колонки единиц
+        width: Ширина плашки
+        linespacing: Межстрочный интервал
+    Returns:
+        None
+    """
+
+    pad: float = 9.0
+    value_x: float = 152.0
+    unit_x: float = 159.0
+    width: float = 196.0
+    linespacing: float = 1.60
+
+
+@dataclass(frozen=True)
+class PlotMarkersConfig:
+    """
+    Площади маркеров на графиках, пункты^2
+    Args:
+        start: Маркер точки старта
+        periapsis: Маркер перицентра на обзорном графике
+        distance_periapsis: Маркер перицентра на графике расстояния
+        system_periapsis: Маркер перицентра на системном графике
+        primary: Маркер центрального тела
+        target: Маркер цели на системном графике
+    Returns:
+        None
+    """
+
+    start: float = 70.0
+    periapsis: float = 210.0
+    distance_periapsis: float = 190.0
+    system_periapsis: float = 230.0
+    primary: float = 200.0
+    target: float = 90.0
+
+
+@dataclass(frozen=True)
+class PlotNotesConfig:
+    """
+    Смещения выносок в пунктах
+    Args:
+        start: Выноска точки старта
+        transfer_periapsis: Выноска перицентра на обзорном графике
+        speed_max: Выноска максимума скорости
+        speed_min: Выноска минимума скорости
+        distance_periapsis: Выноска перицентра на графике расстояния
+        system_periapsis: Выноска перицентра на системном графике
+    Returns:
+        None
+    """
+
+    start: tuple[float, float] = (18.0, -30.0)
+    transfer_periapsis: tuple[float, float] = (-70.0, -34.0)
+    speed_max: tuple[float, float] = (16.0, -14.0)
+    speed_min: tuple[float, float] = (-16.0, 14.0)
+    distance_periapsis: tuple[float, float] = (-18.0, 20.0)
+    system_periapsis: tuple[float, float] = (20.0, -20.0)
+
+
+@dataclass(frozen=True)
+class PlotsConfig:
+    """
+    Параметры статических графиков
+    Args:
+        theme: Тема по умолчанию: science или cosmic
+        out_dir: Каталог сохраняемых PNG
+        cosmic_subdir: Подкаталог для космической темы при выводе обеих
+        transfer: Обзорный график траектории
+        speed: График гелиоцентрической скорости
+        distance: График расстояния до цели
+        system: График пролета в системе центрального тела
+        overview_margin: Отступ кадра обзорного графика
+        system_margin: Отступ кадра системного графика
+        markers: Площади маркеров
+        notes: Смещения выносок
+        info_panel: Геометрия информационной плашки
+    Returns:
+        None
+    """
+
+    theme: str = "science"
+    out_dir: Path = Path("images")
+    cosmic_subdir: str = "cosmic"
+    transfer: FigureConfig = FigureConfig(
+        (11.5, 8.6), (1600,), "transfer_ecliptic.png")
+    speed: FigureConfig = FigureConfig(
+        (14.0, 5.6), (3000,), "speed_profile.png")
+    distance: FigureConfig = FigureConfig(
+        (11.5, 7.0), (2200, 2600, 500), "target_distance.png")
+    system: FigureConfig = FigureConfig(
+        (10.5, 8.6), (3200,), "primary_system.png")
+    overview_margin: float = 1.18
+    system_margin: float = 1.15
+    markers: PlotMarkersConfig = PlotMarkersConfig()
+    notes: PlotNotesConfig = PlotNotesConfig()
+    info_panel: InfoPanelConfig = InfoPanelConfig()
+
+
+@dataclass(frozen=True)
+class VisualizationConfig:
+    """
+    Полная конфигурация отображения
+    Args:
+        display: Выбор отображаемых тел
+        views: Множители масштабов камеры
+        windows: Временные окна в масштабах пролета
+        animation: Параметры интерактивной анимации
+        plots: Параметры статических графиков
+        themes: Точечные переопределения полей тем оформления
+    Returns:
+        None
+    """
+
+    display: DisplayConfig = DisplayConfig()
+    views: ViewsConfig = ViewsConfig()
+    windows: WindowsConfig = WindowsConfig()
+    animation: AnimationConfig = AnimationConfig()
+    plots: PlotsConfig = PlotsConfig()
+    themes: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def resolve_display(self, catalog_ids: Sequence[int],
+                        roles: Sequence[int] = ()) -> "DisplaySelection":
+        """
+        Разрешает списки отображения относительно каталога сцены.
+        Списки, заданные как None, выводятся из состава каталога: тела -
+        все кроме Солнца, подписи и орбиты - тела, обращающиеся вокруг
+        Солнца. Тела с ролью в миссии включаются всегда, если присутствуют
+        в каталоге. Отсутствующие в каталоге ID отбрасываются
+        Args:
+            catalog_ids: NAIF ID тел, доступных в каталоге сцены
+            roles: NAIF ID тел с ролью в миссии (отлет, цель, центр)
+        Returns:
+            Объект DisplaySelection с тремя согласованными списками
+        """
+        available = tuple(int(i) for i in catalog_ids)
+        present = set(available)
+        role_ids = tuple(int(i) for i in roles if int(i) in present)
+        def pick(explicit: tuple[int, ...] | None,
+                 auto: tuple[int, ...]) -> tuple[int, ...]:
+            base = auto if explicit is None else tuple(
+                int(i) for i in explicit if int(i) in present)
+            out = list(base)
+            for role in role_ids:
+                if role != SUN_ID and role not in out:
+                    out.append(role)
+            return tuple(out)
+        bodies_auto = tuple(i for i in available if i != SUN_ID)
+        planets = tuple(
+            i for i in bodies_auto
+            if REFERENCE[i].parent_id in (None, SUN_ID))
+        return DisplaySelection(
+            bodies=pick(self.display.bodies, bodies_auto),
+            labels=pick(self.display.labels, planets),
+            orbits=pick(self.display.orbits, planets),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DisplaySelection:
+    """
+    Разрешенные списки отображаемых тел
+    Args:
+        bodies: Тела, рисуемые маркерами
+        labels: Тела с текстовыми подписями
+        orbits: Тела с рисуемой орбитой
+    Returns:
+        None
+    """
+
+    bodies: tuple[int, ...]
+    labels: tuple[int, ...]
+    orbits: tuple[int, ...]
+
+
+# Разбор
 
 
 def _as_float(value: Any, key: str) -> float:
@@ -237,6 +651,24 @@ def _as_bool(value: Any, key: str) -> bool:
     raise ValueError(f"{key}: ожидалось true или false, получено {value!r}")
 
 
+def _unknown_hint(unknown: set[str], allowed: set[str],
+                  where: str) -> ValueError:
+    """
+    Строит сообщение о неизвестных ключах с подсказкой
+    Args:
+        unknown: Найденные неизвестные ключи
+        allowed: Допустимые ключи
+        where: Путь к разделу для сообщения
+    Returns:
+        Исключение ValueError с перечислением и подсказками
+    """
+    hints = []
+    for key in sorted(unknown):
+        close = difflib.get_close_matches(key, sorted(allowed), n=1)
+        hints.append(f"{key} (возможно, {close[0]})" if close else key)
+    return ValueError(f"Неизвестные ключи в '{where}': " + ", ".join(hints))
+
+
 def _section(raw: dict[str, Any], name: str, allowed: frozenset[str],
              required: frozenset[str] = frozenset()) -> dict[str, Any]:
     """
@@ -260,12 +692,7 @@ def _section(raw: dict[str, Any], name: str, allowed: frozenset[str],
         raise ValueError(f"Раздел '{name}' должен быть отображением")
     unknown = set(block) - allowed
     if unknown:
-        hints = []
-        for key in sorted(unknown):
-            close = difflib.get_close_matches(key, sorted(allowed), n=1)
-            hints.append(f"{key} (возможно, {close[0]})" if close else key)
-        raise ValueError(
-            f"Неизвестные ключи в '{name}': " + ", ".join(hints))
+        raise _unknown_hint(unknown, set(allowed), name)
     missing = required - set(block)
     if missing:
         raise ValueError(
@@ -295,16 +722,95 @@ def _normal(value: Any) -> tuple[float, float, float] | None:
     return vec
 
 
-def load_config(path: Path = DEFAULT_CONFIG_FILE) -> MissionConfig:
+def _coerce(value: Any, tp: Any, where: str) -> Any:
     """
-    Читает YAML, переводит единицы и проверяет конфигурацию
+    Приводит значение YAML к объявленному типу поля
+    Args:
+        value: Исходное значение
+        tp: Объявленный тип поля dataclass
+        where: Путь к полю для сообщения об ошибке
+    Returns:
+        Значение приведенного типа
+    Raises:
+        ValueError: При несоответствии типа или длины кортежа
+    """
+    if tp is Any:
+        return value
+    origin = get_origin(tp)
+    if origin in (Union, UnionType):
+        if value is None:
+            return None
+        args = [a for a in get_args(tp) if a is not type(None)]
+        return _coerce(value, args[0], where)
+    if origin is tuple:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"{where}: ожидался список, получено {value!r}")
+        args = get_args(tp)
+        if len(args) == 2 and args[1] is Ellipsis:
+            return tuple(_coerce(v, args[0], where) for v in value)
+        if len(value) != len(args):
+            raise ValueError(
+                f"{where}: ожидалось {len(args)} значений, получено {len(value)}")
+        return tuple(_coerce(v, a, where) for v, a in zip(value, args))
+    if origin is dict:
+        if not isinstance(value, dict):
+            raise ValueError(f"{where}: ожидалось отображение")
+        return value
+    if tp is float:
+        return _as_float(value, where)
+    if tp is int:
+        return _as_int(value, where)
+    if tp is bool:
+        return _as_bool(value, where)
+    if tp is str:
+        return str(value)
+    if tp is Path:
+        return Path(str(value))
+    return value
+
+
+def _build(cls: type, raw: dict[str, Any], where: str) -> Any:
+    """
+    Рекурсивно собирает dataclass из словаря поверх умолчаний
+    Args:
+        cls: Класс dataclass
+        raw: Словарь переопределений
+        where: Путь к разделу для сообщений об ошибках
+    Returns:
+        Экземпляр cls с примененными переопределениями
+    Raises:
+        ValueError: При неизвестных ключах или неверных типах
+    """
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where}: ожидалось отображение")
+    hints = get_type_hints(cls)
+    known = {f.name for f in fields(cls)}
+    unknown = set(raw) - known
+    if unknown:
+        raise _unknown_hint(unknown, known, where)
+    kwargs: dict[str, Any] = {}
+    for f in fields(cls):
+        if f.name not in raw:
+            continue
+        tp = hints[f.name]
+        path = f"{where}.{f.name}"
+        if isinstance(tp, type) and is_dataclass(tp):
+            kwargs[f.name] = _build(tp, raw[f.name], path)
+        else:
+            kwargs[f.name] = _coerce(raw[f.name], tp, path)
+    return cls(**kwargs)
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    """
+    Читает YAML и проверяет состав верхнеуровневых разделов
     Args:
         path: Путь к YAML-файлу
     Returns:
-        Экземпляр MissionConfig в СИ и радианах
+        Словарь разделов конфигурации
     Raises:
         FileNotFoundError: Если файл не найден
-        ValueError: При ошибках структуры или значений
+        ValueError: При неверной структуре корня или неизвестных разделах
     """
     file = Path(path)
     if not file.is_file():
@@ -315,6 +821,21 @@ def load_config(path: Path = DEFAULT_CONFIG_FILE) -> MissionConfig:
     unknown = set(raw) - _SECTIONS
     if unknown:
         raise ValueError(f"Неизвестные разделы: {sorted(unknown)}")
+    return raw
+
+
+def load_config(path: Path = DEFAULT_CONFIG_FILE) -> MissionConfig:
+    """
+    Читает YAML, переводит единицы и проверяет конфигурацию расчета
+    Args:
+        path: Путь к YAML-файлу
+    Returns:
+        Экземпляр MissionConfig в СИ и радианах
+    Raises:
+        FileNotFoundError: Если файл не найден
+        ValueError: При ошибках структуры или значений
+    """
+    raw = _read_yaml(path)
     m = _section(raw, "mission", _MISSION_KEYS, _MISSION_REQUIRED)
     mo = _section(raw, "model", _MODEL_KEYS, frozenset({"bodies"}))
     nu = _section(raw, "numerics", _NUMERICS_KEYS)
@@ -380,9 +901,33 @@ def load_config(path: Path = DEFAULT_CONFIG_FILE) -> MissionConfig:
     return cfg
 
 
+def load_visualization_config(
+        path: Path = DEFAULT_CONFIG_FILE) -> VisualizationConfig:
+    """
+    Читает раздел visualization поверх умолчаний схемы.
+    Раздел необязателен: при его отсутствии возвращаются умолчания.
+    Имена полей тем проверяются на стороне визуализации, поскольку
+    описание темы принадлежит слою отображения, а не расчету
+    Args:
+        path: Путь к YAML-файлу
+    Returns:
+        Экземпляр VisualizationConfig
+    Raises:
+        FileNotFoundError: Если файл не найден
+        ValueError: При ошибках структуры или значений
+    """
+    raw = _read_yaml(path)
+    block = raw.get("visualization") or {}
+    if not isinstance(block, dict):
+        raise ValueError("Раздел 'visualization' должен быть отображением")
+    cfg = _build(VisualizationConfig, block, "visualization")
+    validate_visualization(cfg)
+    return cfg
+
+
 def validate(cfg: MissionConfig) -> None:
     """
-    Проверяет физический и численный смысл конфигурации
+    Проверяет физический и численный смысл конфигурации расчета
     Args:
         cfg: Разрешенная конфигурация
     Returns:
@@ -409,7 +954,7 @@ def validate(cfg: MissionConfig) -> None:
             raise ValueError(f"model.bodies: тело {body} не в справочнике")
     if len(set(cfg.bodies)) != len(cfg.bodies):
         raise ValueError("model.bodies содержит повторы")
-    if 10 not in cfg.bodies:
+    if SUN_ID not in cfg.bodies:
         raise ValueError("model.bodies должен включать Солнце (10)")
     for role, body in (("departure_id", cfg.departure_id),
                        ("target_id", cfg.target_id),
@@ -442,3 +987,122 @@ def validate(cfg: MissionConfig) -> None:
         raise ValueError("недопустимые параметры эфемерид")
     if cfg.margin_days < 0.0:
         raise ValueError("margin_days не может быть отрицательным")
+
+
+def validate_visualization(cfg: VisualizationConfig) -> None:
+    """
+    Проверяет смысл параметров отображения
+    Args:
+        cfg: Разрешенная конфигурация визуализации
+    Returns:
+        None
+    Raises:
+        ValueError: При недопустимых значениях
+    """
+    for group in (cfg.display.bodies, cfg.display.labels, cfg.display.orbits):
+        if group is None:
+            continue
+        for body in group:
+            if body not in REFERENCE:
+                raise ValueError(
+                    f"visualization.display: тело {body} не в справочнике")
+    v = cfg.views
+    if v.overview_margin <= 1.0:
+        raise ValueError("views.overview_margin должно быть больше единицы")
+    for name in ("inner_au", "primary_orbit_factor", "target_radius_factor",
+                 "zoom_min_radius_factor", "follow_distance_divisor",
+                 "follow_min_radius_factor"):
+        if getattr(v, name) <= 0.0:
+            raise ValueError(f"views.{name} должно быть положительным")
+    if not 0.0 < v.damping <= 1.0:
+        raise ValueError("views.damping должно лежать в (0, 1]")
+    if not 0.0 < v.wheel_in < 1.0:
+        raise ValueError("views.wheel_in должно лежать в (0, 1)")
+    if v.wheel_out <= 1.0:
+        raise ValueError("views.wheel_out должно быть больше единицы")
+    if v.zoom_max_factor <= 1.0:
+        raise ValueError("views.zoom_max_factor должно быть больше единицы")
+    for name in ("primary_max_fraction", "follow_max_fraction"):
+        if not 0.0 < getattr(v, name) <= 1.0:
+            raise ValueError(f"views.{name} должно лежать в (0, 1]")
+    w = cfg.windows
+    for name in ("approach_tau", "flyby_tau", "speed_zoom_tau",
+                 "system_zoom_tau", "near_radius_factor"):
+        if getattr(w, name) <= 0.0:
+            raise ValueError(f"windows.{name} должно быть положительным")
+    if w.flyby_tau >= w.approach_tau:
+        raise ValueError("windows.flyby_tau должно быть меньше approach_tau")
+    a = cfg.animation
+    if a.frames < 8:
+        raise ValueError("animation.frames должно быть не меньше 8")
+    if a.fps < 1 or a.interval_ms < 1:
+        raise ValueError("animation.fps и interval_ms должны быть положительными")
+    if not 0.0 < a.rate_min <= a.rate_max:
+        raise ValueError("ожидается 0 < animation.rate_min <= rate_max")
+    if a.cruise_fraction + a.approach_fraction >= 1.0:
+        raise ValueError("сумма долей кадров крейсера и подхода должна быть < 1")
+    if a.cruise_fraction <= 0.0 or a.approach_fraction <= 0.0:
+        raise ValueError("доли кадров должны быть положительными")
+    if a.stars < 0 or a.twinkle < 0 or a.fast_stars < 0:
+        raise ValueError("число звезд не может быть отрицательным")
+    if a.nebula_size < 32:
+        raise ValueError("animation.nebula_size должно быть не меньше 32")
+    if a.trail_window < 2:
+        raise ValueError("animation.trail_window должно быть не меньше 2")
+    if a.spark_capacity < 1:
+        raise ValueError("animation.spark_capacity должно быть положительным")
+    if a.craft_scale <= 0.0 or a.size_cap <= 0.0 or a.glow_cap <= 0.0:
+        raise ValueError("размеры зонда и потолки должны быть положительными")
+    if a.view not in VIEW_NAMES:
+        raise ValueError(f"animation.view: допустимы {VIEW_NAMES}")
+    if not 0.0 < a.ui_band < 1.0:
+        raise ValueError("animation.ui_band должно лежать в (0, 1)")
+    if len(a.button_x) < 6:
+        raise ValueError("animation.button_x: нужно не менее 6 позиций")
+    if not 0.0 < a.autopause_x < 1.0:
+        raise ValueError("animation.autopause_x должно лежать в (0, 1)")
+    if a.dpi < 20:
+        raise ValueError("animation.dpi должно быть не меньше 20")
+    if len(a.figsize) != 2 or min(a.figsize) <= 0.0:
+        raise ValueError("animation.figsize: два положительных числа")
+    h = a.hud
+    if h.scale <= 0.0:
+        raise ValueError("animation.hud.scale должно быть положительным")
+    for name in ("width", "height", "font", "linespacing", "pad",
+                 "title_font", "phase_font", "foot_font"):
+        if getattr(h, name) <= 0.0:
+            raise ValueError(f"animation.hud.{name} должно быть положительным")
+    if not h.pad < h.value_x < h.unit_x < h.width:
+        raise ValueError("animation.hud: ожидается pad < value_x < unit_x < width")
+    p = cfg.plots
+    if p.theme not in THEME_NAMES:
+        raise ValueError(f"plots.theme: допустимы {THEME_NAMES}")
+    for name in ("transfer", "speed", "distance", "system"):
+        fig = getattr(p, name)
+        if min(fig.figsize) <= 0.0:
+            raise ValueError(f"plots.{name}.figsize: положительные числа")
+        if not fig.samples or min(fig.samples) < 2:
+            raise ValueError(f"plots.{name}.samples: значения не меньше 2")
+        if not fig.filename:
+            raise ValueError(f"plots.{name}.filename не может быть пустым")
+    if len(p.distance.samples) != 3:
+        raise ValueError("plots.distance.samples: три значения (крейсер, окно, хвост)")
+    for fig in (p.transfer, p.speed, p.system):
+        if len(fig.samples) != 1:
+            raise ValueError("plots.*.samples: одно значение для этого графика")
+    if p.overview_margin <= 1.0 or p.system_margin <= 1.0:
+        raise ValueError("отступы кадра должны быть больше единицы")
+    ip = p.info_panel
+    if not 0.0 < ip.pad < ip.value_x < ip.unit_x < ip.width:
+        raise ValueError("plots.info_panel: ожидается pad < value_x < unit_x < width")
+    if ip.linespacing <= 0.0:
+        raise ValueError("plots.info_panel.linespacing должно быть положительным")
+    for name in ("start", "periapsis", "distance_periapsis",
+                 "system_periapsis", "primary", "target"):
+        if getattr(p.markers, name) <= 0.0:
+            raise ValueError(f"plots.markers.{name} должно быть положительным")
+    for theme, overrides in cfg.themes.items():
+        if theme not in THEME_NAMES:
+            raise ValueError(f"visualization.themes: допустимы {THEME_NAMES}")
+        if not isinstance(overrides, dict):
+            raise ValueError(f"visualization.themes.{theme}: ожидалось отображение")
