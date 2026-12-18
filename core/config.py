@@ -5,7 +5,7 @@
 точкой знает про единицы.
 Визуализация читается отдельным загрузчиком из того же файла: раздел
 visualization описывается деревом dataclasses с умолчаниями, поэтому
-в YAML можно переопределить подмножество полей
+в YAML можно переопределить любое подмножество полей
 """
 
 import difflib
@@ -13,8 +13,8 @@ import json
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from types import UnionType
-from typing import (Any, Literal, Union, get_args, get_origin,
-                    get_type_hints, Sequence)
+from typing import (Any, Literal, Union, Sequence, get_args, get_origin,
+                    get_type_hints)
 import yaml
 from .catalog import REFERENCE, SUN_ID, default_model_ids
 
@@ -50,6 +50,8 @@ THEME_NAMES: tuple[str, ...] = ("science", "cosmic")
 VIEW_NAMES: tuple[str, ...] = (
     "overview", "inner", "primary", "target", "follow", "free",
 )
+# Синонимы автоматического выбора для необязательных полей
+_AUTO_WORDS: frozenset[str] = frozenset({"auto", "automatic"})
 
 
 # Расчет
@@ -164,7 +166,8 @@ class MissionConfig:
         known = {f.name for f in fields(cls)}
         unknown = set(raw) - known
         if unknown:
-            raise ValueError(f"Неизвестные поля конфигурации: {sorted(unknown)}")
+            raise ValueError(
+                f"Неизвестные поля конфигурации: {sorted(unknown)}")
         data = dict(raw)
         for key in ("kernel_dir", "cache_dir", "output_file", "report_file"):
             if key in data:
@@ -197,11 +200,12 @@ class MissionConfig:
 @dataclass(frozen=True)
 class DisplayConfig:
     """
-    Выбор отображаемых тел
+    Выбор отображаемых тел.
+    Автоматический выбор задается как null, так и строкой 'auto'
     Args:
-        bodies: NAIF ID рисуемых тел; None - все тела модели кроме Солнца
-        labels: NAIF ID подписываемых тел; None - планеты и роли миссии
-        orbits: NAIF ID тел с рисуемой орбитой; None - тела вокруг Солнца
+        bodies: NAIF ID рисуемых тел; auto/null - все тела модели кроме Солнца
+        labels: NAIF ID подписываемых тел; auto/null - планеты и роли миссии
+        orbits: NAIF ID тел с рисуемой орбитой; auto/null - тела вокруг Солнца
         include_sun: Рисовать ли Солнце отдельными слоями свечения
     Returns:
         None
@@ -541,10 +545,10 @@ class VisualizationConfig:
                         roles: Sequence[int] = ()) -> "DisplaySelection":
         """
         Разрешает списки отображения относительно каталога сцены.
-        Списки, заданные как None, выводятся из состава каталога: тела -
-        все кроме Солнца, подписи и орбиты - тела, обращающиеся вокруг
-        Солнца. Тела с ролью в миссии включаются всегда, если присутствуют
-        в каталоге. Отсутствующие в каталоге ID отбрасываются
+        Списки, заданные как auto/null, выводятся из состава каталога:
+        тела - все кроме Солнца, подписи и орбиты - тела, обращающиеся
+        вокруг Солнца. Тела с ролью в миссии включаются всегда, если
+        присутствуют в каталоге. Отсутствующие в каталоге ID отбрасываются
         Args:
             catalog_ids: NAIF ID тел, доступных в каталоге сцены
             roles: NAIF ID тел с ролью в миссии (отлет, цель, центр)
@@ -554,6 +558,7 @@ class VisualizationConfig:
         available = tuple(int(i) for i in catalog_ids)
         present = set(available)
         role_ids = tuple(int(i) for i in roles if int(i) in present)
+
         def pick(explicit: tuple[int, ...] | None,
                  auto: tuple[int, ...]) -> tuple[int, ...]:
             base = auto if explicit is None else tuple(
@@ -563,6 +568,7 @@ class VisualizationConfig:
                 if role != SUN_ID and role not in out:
                     out.append(role)
             return tuple(out)
+
         bodies_auto = tuple(i for i in available if i != SUN_ID)
         planets = tuple(
             i for i in bodies_auto
@@ -711,7 +717,7 @@ def _normal(value: Any) -> tuple[float, float, float] | None:
         ValueError: При неверном формате или нулевой длине
     """
     if value is None or (isinstance(value, str)
-                         and value.strip().lower() == "auto"):
+                         and value.strip().lower() in _AUTO_WORDS):
         return None
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         raise ValueError(
@@ -724,7 +730,9 @@ def _normal(value: Any) -> tuple[float, float, float] | None:
 
 def _coerce(value: Any, tp: Any, where: str) -> Any:
     """
-    Приводит значение YAML к объявленному типу поля
+    Приводит значение YAML к объявленному типу поля.
+    У необязательного поля (X | None) строка 'auto' означает None:
+    автоматический выбор значения на стороне потребителя
     Args:
         value: Исходное значение
         tp: Объявленный тип поля dataclass
@@ -738,10 +746,15 @@ def _coerce(value: Any, tp: Any, where: str) -> Any:
         return value
     origin = get_origin(tp)
     if origin in (Union, UnionType):
+        args = get_args(tp)
         if value is None:
             return None
-        args = [a for a in get_args(tp) if a is not type(None)]
-        return _coerce(value, args[0], where)
+        optional = type(None) in args
+        if (optional and isinstance(value, str)
+                and value.strip().lower() in _AUTO_WORDS):
+            return None
+        real = [a for a in args if a is not type(None)]
+        return _coerce(value, real[0], where)
     if origin is tuple:
         if not isinstance(value, (list, tuple)):
             raise ValueError(f"{where}: ожидался список, получено {value!r}")
@@ -750,7 +763,8 @@ def _coerce(value: Any, tp: Any, where: str) -> Any:
             return tuple(_coerce(v, args[0], where) for v in value)
         if len(value) != len(args):
             raise ValueError(
-                f"{where}: ожидалось {len(args)} значений, получено {len(value)}")
+                f"{where}: ожидалось {len(args)} значений, "
+                f"получено {len(value)}")
         return tuple(_coerce(v, a, where) for v, a in zip(value, args))
     if origin is dict:
         if not isinstance(value, dict):
@@ -1036,11 +1050,13 @@ def validate_visualization(cfg: VisualizationConfig) -> None:
     if a.frames < 8:
         raise ValueError("animation.frames должно быть не меньше 8")
     if a.fps < 1 or a.interval_ms < 1:
-        raise ValueError("animation.fps и interval_ms должны быть положительными")
+        raise ValueError(
+            "animation.fps и interval_ms должны быть положительными")
     if not 0.0 < a.rate_min <= a.rate_max:
         raise ValueError("ожидается 0 < animation.rate_min <= rate_max")
     if a.cruise_fraction + a.approach_fraction >= 1.0:
-        raise ValueError("сумма долей кадров крейсера и подхода должна быть < 1")
+        raise ValueError(
+            "сумма долей кадров крейсера и подхода должна быть < 1")
     if a.cruise_fraction <= 0.0 or a.approach_fraction <= 0.0:
         raise ValueError("доли кадров должны быть положительными")
     if a.stars < 0 or a.twinkle < 0 or a.fast_stars < 0:
@@ -1071,9 +1087,11 @@ def validate_visualization(cfg: VisualizationConfig) -> None:
     for name in ("width", "height", "font", "linespacing", "pad",
                  "title_font", "phase_font", "foot_font"):
         if getattr(h, name) <= 0.0:
-            raise ValueError(f"animation.hud.{name} должно быть положительным")
+            raise ValueError(
+                f"animation.hud.{name} должно быть положительным")
     if not h.pad < h.value_x < h.unit_x < h.width:
-        raise ValueError("animation.hud: ожидается pad < value_x < unit_x < width")
+        raise ValueError(
+            "animation.hud: ожидается pad < value_x < unit_x < width")
     p = cfg.plots
     if p.theme not in THEME_NAMES:
         raise ValueError(f"plots.theme: допустимы {THEME_NAMES}")
@@ -1086,23 +1104,30 @@ def validate_visualization(cfg: VisualizationConfig) -> None:
         if not fig.filename:
             raise ValueError(f"plots.{name}.filename не может быть пустым")
     if len(p.distance.samples) != 3:
-        raise ValueError("plots.distance.samples: три значения (крейсер, окно, хвост)")
+        raise ValueError(
+            "plots.distance.samples: три значения (крейсер, окно, хвост)")
     for fig in (p.transfer, p.speed, p.system):
         if len(fig.samples) != 1:
-            raise ValueError("plots.*.samples: одно значение для этого графика")
+            raise ValueError(
+                "plots.*.samples: одно значение для этого графика")
     if p.overview_margin <= 1.0 or p.system_margin <= 1.0:
         raise ValueError("отступы кадра должны быть больше единицы")
     ip = p.info_panel
     if not 0.0 < ip.pad < ip.value_x < ip.unit_x < ip.width:
-        raise ValueError("plots.info_panel: ожидается pad < value_x < unit_x < width")
+        raise ValueError(
+            "plots.info_panel: ожидается pad < value_x < unit_x < width")
     if ip.linespacing <= 0.0:
-        raise ValueError("plots.info_panel.linespacing должно быть положительным")
+        raise ValueError(
+            "plots.info_panel.linespacing должно быть положительным")
     for name in ("start", "periapsis", "distance_periapsis",
                  "system_periapsis", "primary", "target"):
         if getattr(p.markers, name) <= 0.0:
-            raise ValueError(f"plots.markers.{name} должно быть положительным")
+            raise ValueError(
+                f"plots.markers.{name} должно быть положительным")
     for theme, overrides in cfg.themes.items():
         if theme not in THEME_NAMES:
-            raise ValueError(f"visualization.themes: допустимы {THEME_NAMES}")
+            raise ValueError(
+                f"visualization.themes: допустимы {THEME_NAMES}")
         if not isinstance(overrides, dict):
-            raise ValueError(f"visualization.themes.{theme}: ожидалось отображение")
+            raise ValueError(
+                f"visualization.themes.{theme}: ожидалось отображение")

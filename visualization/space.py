@@ -1,48 +1,40 @@
 """
 Космическое оформление сцены: туманность, звезды, палитра тел.
-Модуль отвечает только за визуальный язык (SRP) и переиспользуется
-анимацией и, при необходимости, статическими графиками
+Модуль отвечает только за визуальный язык (SRP). Метаданные тел
+читаются из справочника core.catalog через тонкие обертки, чтобы
+графики и анимация обращались к каталогу одним способом
 """
 
 from dataclasses import dataclass
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap, to_rgb
 from scipy.ndimage import gaussian_filter
+from core.catalog import REFERENCE
 
 
-SPACE_BLACK = "#04030A"
-VOID_EDGE = "#000000"
-NEBULA_HUES = (
+SPACE_BLACK: str = "#04030A"
+VOID_EDGE: str = "#000000"
+NEBULA_HUES: tuple[tuple[float, float, float], ...] = (
     (0.40, 0.06, 0.66),
     (0.86, 0.10, 0.46),
     (0.05, 0.52, 0.78),
 )
-STAR_COLORS = (
+STAR_COLORS: tuple[str, ...] = (
     "#9DB4FF", "#C7D8FF", "#FFFFFF",
     "#FFF3E0", "#FFD9A0", "#FFB07A",
 )
-STAR_WEIGHTS = (0.10, 0.18, 0.30, 0.20, 0.14, 0.08)
-TRAIL_CMAP = LinearSegmentedColormap.from_list(
+STAR_WEIGHTS: tuple[float, ...] = (0.10, 0.18, 0.30, 0.20, 0.14, 0.08)
+TRAIL_CMAP: LinearSegmentedColormap = LinearSegmentedColormap.from_list(
     "ion_trail",
     [(0.00, "#2B0A5E"), (0.28, "#7A1FA2"), (0.55, "#FF2D95"),
      (0.80, "#00E5FF"), (1.00, "#FFFFFF")],
 )
-BODY_STYLE: dict[int, tuple[str, str, float]] = {
-    1:   ("#C2B2A3", "#8C7B6B", 46.0),      # Меркурий
-    2:   ("#FFD166", "#FF9F1C", 84.0),      # Венера
-    399: ("#3FA9F5", "#00E5FF", 98.0),      # Земля
-    301: ("#DDE3EE", "#8FA3C8", 34.0),      # Луна
-    4:   ("#FF5A36", "#FF2D00", 68.0),      # Марс
-    5:   ("#FFA94D", "#FF7B00", 205.0),     # Юпитер
-    699: ("#FFE08A", "#FFC247", 170.0),     # Сатурн
-    606: ("#E8873A", "#FF9F1C", 44.0),      # Титан
-}
-RING_COLOR = "#F2D9A0"
-HUD_ACCENT = "#00E5FF"
-HUD_WARN = "#FFB020"
-HUD_TEXT = "#EAF6FF"
-HUD_DIM = "#7FA8C8"
-_SUN_LAYERS = (
+RING_COLOR: str = "#F2D9A0"
+HUD_ACCENT: str = "#00E5FF"
+HUD_WARN: str = "#FFB020"
+HUD_TEXT: str = "#EAF6FF"
+HUD_DIM: str = "#7FA8C8"
+_SUN_LAYERS: tuple[tuple[str, float, float], ...] = (
     ("#FF4D00", 5200.0, 0.045),
     ("#FF7A00", 2600.0, 0.080),
     ("#FFA733", 1250.0, 0.150),
@@ -69,6 +61,102 @@ class StarField:
     sizes: np.ndarray
     colors: np.ndarray
     alphas: np.ndarray
+
+
+def body_name_ru(naif_id: int) -> str:
+    """
+    Русское имя тела в именительном падеже
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        Имя либо строковое представление ID
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return entry.name_ru if entry is not None else str(naif_id)
+
+
+def body_name_gen(naif_id: int) -> str:
+    """
+    Русское имя тела в родительном падеже
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        Имя в родительном падеже либо строковое представление ID
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return entry.name_ru_gen if entry is not None else str(naif_id)
+
+
+def body_core_color(naif_id: int) -> str:
+    """
+    Цвет ядра тела для темной темы
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        HEX-цвет
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return entry.color if entry is not None else "#AAAAAA"
+
+
+def body_glow_color(naif_id: int) -> str:
+    """
+    Цвет свечения тела для темной темы
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        HEX-цвет
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return entry.glow if entry is not None else "#888888"
+
+
+def body_print_color(naif_id: int) -> str:
+    """
+    Цвет тела для светлой (печатной) темы
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        HEX-цвет
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return entry.print_color if entry is not None else "#888888"
+
+
+def body_marker_size(naif_id: int) -> float:
+    """
+    Базовая площадь маркера тела в пунктах^2
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        Площадь маркера
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return entry.marker if entry is not None else 40.0
+
+
+def body_parent(naif_id: int) -> int | None:
+    """
+    NAIF ID центрального тела обращения
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        NAIF ID родителя либо None
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return entry.parent_id if entry is not None else None
+
+
+def body_has_rings(naif_id: int) -> bool:
+    """
+    Признак наличия рисуемых колец
+    Args:
+        naif_id: NAIF ID тела
+    Returns:
+        True, если вокруг тела следует рисовать кольца
+    """
+    entry = REFERENCE.get(int(naif_id))
+    return bool(entry.has_rings) if entry is not None else False
 
 
 def sun_layers() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -124,8 +212,9 @@ def nebula_image(size: int = 380, seed: int = 11,
     return np.clip(rgb, 0.0, 1.0)
 
 
-def make_stars(count: int, xlim: tuple[float, float], ylim: tuple[float, float],
-               seed: int = 5, band_fraction: float = 0.34) -> StarField:
+def make_stars(count: int, xlim: tuple[float, float],
+               ylim: tuple[float, float], seed: int = 5,
+               band_fraction: float = 0.34) -> StarField:
     """
     Строит звездное поле со сгущением к полосе Млечного Пути
     Args:
@@ -173,6 +262,8 @@ def spike_segments(xy: np.ndarray, sizes: np.ndarray, scale: float,
     Returns:
         Список отрезков для LineCollection
     """
+    if len(sizes) == 0:
+        return []
     order = np.argsort(sizes)[-n_bright:]
     segments: list[np.ndarray] = []
     for i in order:

@@ -1,10 +1,16 @@
 """
 Статические графики перелета в двух оформлениях.
-Научная тема (science) - светлая. Космическая (cosmic) - темная, со свечением
-и туманностью. Геометрия и данные одинаковы, различается только оформление
+Все списки тел, размеры фигур, окна, маркеры, смещения выносок и имена
+файлов приходят из конфигурации отображения (Scene.viz). Масштабы
+выводятся из геометрии миссии (Scene.scales).
+Порядок отрисовки фиксирован: данные -> компоновка -> равномасштабный
+кадр -> кривые и маркеры -> раскладка подписей -> выноски и плашки.
+Компоновка выполняется до установки границ, поэтому кадр согласован с
+формой рамки и matplotlib не корректирует ограничения
 """
 
-from dataclasses import dataclass
+import difflib
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 import matplotlib.pyplot as plt
@@ -12,25 +18,13 @@ import numpy as np
 import spiceypy as spice
 from matplotlib.collections import LineCollection
 from matplotlib.patches import Ellipse, FancyBboxPatch
+from core.catalog import SUN_ID, has_rings, name_ru, name_ru_gen, spec
+from core.config import InfoPanelConfig
 from dynamics.bodies import find
+from .labels import LabelPlacer, LabelRequest
 from .scene import AU, DAY, Scene, ecliptic_au
-from .space import (BODY_STYLE, HUD_ACCENT, HUD_DIM, HUD_TEXT, HUD_WARN,
-                    SPACE_BLACK, TRAIL_CMAP, make_stars, nebula_image,
-                    sun_layers)
-
-
-_PLANETS = (1, 2, 399, 4, 5, 699)
-_NAMES = {1: "Меркурий", 2: "Венера", 399: "Земля", 301: "Луна",
-          4: "Марс", 5: "Юпитер", 699: "Сатурн", 606: "Титан"}
-_PRINT_BODIES = {
-    1: "#8C7853", 2: "#C9A227", 399: "#2E6F9E", 301: "#7F8C8D",
-    4: "#A63D2F", 5: "#B07D3B", 699: "#BFA46F", 606: "#C1662F",
-}
-_INFO_PAD = 9.0
-_INFO_VAL_X = 152.0
-_INFO_UNIT_X = 159.0
-_INFO_W = 196.0
-_INFO_LS = 1.60
+from .space import (HUD_ACCENT, HUD_DIM, HUD_TEXT, HUD_WARN, SPACE_BLACK,
+                    TRAIL_CMAP, make_stars, nebula_image, sun_layers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +56,6 @@ class Theme:
         mono: Использовать моноширинный шрифт
         panel_face: Фон выносок и легенды
         fill_alpha: Прозрачность заливки под кривыми
-        body_colors: Цвета тел по NAIF ID
         title_size: Кегль заголовка
         label_size: Кегль подписей осей
         tick_size: Кегль делений и аннотаций
@@ -94,13 +87,12 @@ class Theme:
     mono: bool
     panel_face: str
     fill_alpha: float
-    body_colors: dict[int, str]
     title_size: float
     label_size: float
     tick_size: float
 
 
-SCIENCE = Theme(
+SCIENCE: Theme = Theme(
     name="science", fig_face="#FFFFFF", axes_face="#FFFFFF",
     text="#16202A", text_dim="#5A6672", accent="#1F6FB2",
     warn="#C0392B", trajectory="#B03A2E", trajectory_lw=1.9,
@@ -108,9 +100,8 @@ SCIENCE = Theme(
     hide_spines=True, orbit_alpha=0.42, body_edge="#FFFFFF",
     body_scale=1.0, glow=False, nebula=False, star_count=0,
     gradient=False, dpi=180, mono=False, panel_face="#FFFFFF",
-    fill_alpha=0.12, body_colors=_PRINT_BODIES,
-    title_size=13.5, label_size=11.0, tick_size=9.5)
-COSMIC = Theme(
+    fill_alpha=0.12, title_size=13.5, label_size=11.0, tick_size=9.5)
+COSMIC: Theme = Theme(
     name="cosmic", fig_face="#000000", axes_face=SPACE_BLACK,
     text=HUD_TEXT, text_dim=HUD_DIM, accent=HUD_ACCENT, warn=HUD_WARN,
     trajectory="#00E5FF", trajectory_lw=2.3,
@@ -118,26 +109,82 @@ COSMIC = Theme(
     hide_spines=False, orbit_alpha=0.24, body_edge="#FFFFFF",
     body_scale=1.3, glow=True, nebula=True, star_count=520,
     gradient=True, dpi=170, mono=True, panel_face="#050B16",
-    fill_alpha=0.20, body_colors={k: v[0] for k, v in BODY_STYLE.items()},
-    title_size=15.5, label_size=11.0, tick_size=9.0)
-_THEMES = {"science": SCIENCE, "cosmic": COSMIC}
+    fill_alpha=0.20, title_size=15.5, label_size=11.0, tick_size=9.0)
+_THEMES: dict[str, Theme] = {"science": SCIENCE, "cosmic": COSMIC}
 
 
-def get_theme(theme: str | Theme) -> Theme:
+def get_theme(theme: str | Theme,
+              overrides: dict[str, Any] | None = None) -> Theme:
     """
-    Возвращает объект темы по имени или пропускает готовый объект
+    Возвращает тему с примененными переопределениями из YAML
     Args:
-        theme: Имя темы ('science', 'cosmic') либо объект Theme
+        theme: Имя темы либо готовый объект Theme
+        overrides: Точечные переопределения полей темы
     Returns:
         Объект Theme
     Raises:
-        ValueError: Если имя темы неизвестно
+        ValueError: Если имя темы или поле переопределения неизвестно
     """
     if isinstance(theme, Theme):
         return theme
     if theme not in _THEMES:
         raise ValueError(f"Неизвестная тема: {theme}")
-    return _THEMES[theme]
+    base = _THEMES[theme]
+    if not overrides:
+        return base
+    known = {f.name for f in fields(Theme)}
+    unknown = set(overrides) - known
+    if unknown:
+        hints = []
+        for key in sorted(unknown):
+            close = difflib.get_close_matches(key, sorted(known), n=1)
+            hints.append(f"{key} (возможно, {close[0]})" if close else key)
+        raise ValueError(
+            f"visualization.themes.{theme}: неизвестные поля "
+            + ", ".join(hints))
+    return replace(base, **overrides)
+
+
+def _theme_for(scene: Scene, theme: str | Theme | None) -> Theme:
+    """
+    Разрешает тему из аргумента или конфигурации сцены
+    Args:
+        scene: Данные траектории и настроек
+        theme: Явная тема либо None - взять из конфигурации
+    Returns:
+        Объект Theme
+    """
+    if isinstance(theme, Theme):
+        return theme
+    name = scene.viz.plots.theme if theme is None else theme
+    return get_theme(name, scene.viz.themes.get(name))
+
+
+def _body_color_for(theme: Theme, naif_id: int) -> str:
+    """
+    Цвет тела с учетом темы оформления
+    Args:
+        theme: Оформление
+        naif_id: NAIF ID тела
+    Returns:
+        HEX-цвет
+    """
+    entry = spec(naif_id)
+    return entry.print_color if theme.name == "science" else entry.color
+
+
+def _priority(scene: Scene) -> dict[int, int]:
+    """
+    Приоритеты размещения подписей: роли миссии важнее прочих тел
+    Args:
+        scene: Данные траектории и настроек
+    Returns:
+        Словарь NAIF ID -> приоритет (меньше значит важнее)
+    """
+    order = (scene.target_id, scene.primary_id, scene.departure_id)
+    ranks = {body: rank for rank, body in enumerate(order)}
+    return {bid: ranks.get(bid, len(order))
+            for bid in scene.display.bodies}
 
 
 def osculating_ellipse(r: np.ndarray, v: np.ndarray, mu: float,
@@ -251,9 +298,7 @@ def _style(ax: Any, theme: Theme, xlabel: str, ylabel: str,
 
 def _backdrop(ax: Any, theme: Theme, seed: int = 11) -> None:
     """
-    Рисует космический фон в координатах осей.
-    Привязка к transAxes делает фон независимым от масштаба данных,
-    в том числе логарифмического
+    Рисует космический фон в координатах осей
     Args:
         ax: Оси matplotlib
         theme: Оформление
@@ -325,7 +370,7 @@ def _gradient(ax: Any, xy: np.ndarray, lw: float, theme: Theme,
 
 
 def _body(ax: Any, x: float, y: float, color: str, size: float,
-          theme: Theme, zorder: float = 8.0, marker: str = "o") -> None:
+          theme: Theme, zorder: float = 8.0, marker: str = "o") -> float:
     """
     Рисует тело с гало и обводкой
     Args:
@@ -333,12 +378,12 @@ def _body(ax: Any, x: float, y: float, color: str, size: float,
         x: Абсцисса
         y: Ордината
         color: Цвет тела
-        size: Площадь маркера
+        size: Базовая площадь маркера
         theme: Оформление
         zorder: Порядок отрисовки
         marker: Форма маркера
     Returns:
-        None
+        Радиус маркера в пунктах (для раскладки подписей)
     """
     size *= theme.body_scale
     if theme.glow:
@@ -348,6 +393,7 @@ def _body(ax: Any, x: float, y: float, color: str, size: float,
                    linewidths=0.0, zorder=zorder - 0.1)
     ax.scatter([x], [y], s=size, color=color, marker=marker,
                edgecolors=theme.body_edge, linewidths=0.7, zorder=zorder)
+    return float(np.sqrt(size / np.pi))
 
 
 def _sun(ax: Any, theme: Theme, x: float = 0.0, y: float = 0.0) -> None:
@@ -371,14 +417,80 @@ def _sun(ax: Any, theme: Theme, x: float = 0.0, y: float = 0.0) -> None:
                    edgecolors="#7A5C00", linewidths=0.8, zorder=8)
 
 
+def _rings(ax: Any, span: float, naif_id: int) -> None:
+    """
+    Рисует кольца, если они есть у тела по справочнику
+    Args:
+        ax: Оси matplotlib
+        span: Масштаб кадра, млн км
+        naif_id: NAIF ID тела в центре кадра
+    Returns:
+        None
+    """
+    if not has_rings(naif_id):
+        return
+    for mult, alpha, lw in ((1.0, 0.75, 1.9), (0.66, 0.45, 1.1)):
+        ax.add_patch(Ellipse((0.0, 0.0), span * 0.20 * mult,
+                             span * 0.070 * mult, angle=-18.0,
+                             fill=False, edgecolor="#F2D9A0",
+                             linewidth=lw, alpha=alpha, zorder=7))
+
+
+def _tags(ax: Any, theme: Theme, requests: list[LabelRequest],
+          obstacles: list[tuple[tuple[float, float], float]],
+          colors: dict[int, str]) -> None:
+    """
+    Раскладывает и рисует подписи тел без наложений
+    Args:
+        ax: Оси matplotlib
+        theme: Оформление
+        requests: Запросы на размещение
+        obstacles: Маркеры тел как препятствия (точка, радиус в пунктах)
+        colors: Цвета подписей по NAIF ID
+    Returns:
+        None
+    """
+    if not requests:
+        return
+    placer = LabelPlacer(ax, theme.tick_size - 0.5, _font(theme))
+    placer.measure([req.text for req in requests])
+    layout = placer.place(requests, obstacles)
+    leaders: list[np.ndarray] = []
+    lead_colors: list[Any] = []
+    for req in requests:
+        place = layout.get(req.key)
+        if place is None:
+            continue
+        color = colors[req.key]
+        ax.annotate(
+            req.text, xy=req.xy, xytext=place.offset,
+            textcoords="offset points", ha=place.ha, va=place.va,
+            color=color, fontsize=theme.tick_size - 0.5,
+            family=_font(theme), zorder=12,
+            bbox=dict(boxstyle="round,pad=0.22",
+                      facecolor=theme.panel_face, edgecolor="none",
+                      alpha=0.82))
+        if place.leader:
+            anchor = ax.transData.transform(req.xy)
+            tip = ax.transData.transform(req.xy) + np.asarray(
+                place.offset) * float(ax.figure.dpi) / 72.0
+            start = ax.transData.inverted().transform(anchor)
+            end = ax.transData.inverted().transform(tip)
+            leaders.append(np.array([start[:2], end[:2]]))
+            lead_colors.append(color)
+    if leaders:
+        rgba = [(*plt.matplotlib.colors.to_rgb(c), 0.55)
+                for c in lead_colors]
+        ax.add_collection(LineCollection(leaders, colors=rgba,
+                                         linewidths=0.7, zorder=11))
+
+
 def _note(ax: Any, xy: tuple[float, float], text: str, theme: Theme,
           offset: tuple[float, float], color: str | None = None) -> None:
     """
     Добавляет аннотацию с выноской, удерживая ее внутри осей.
-    Смещение задается в пунктах и не зависит от масштаба данных.
-    Если точка привязки стоит у края кадра, направление смещения
-    разворачивается внутрь, чтобы текст не выходил за оси и не
-    накладывался на заголовок
+    Вызывать после установки границ кадра: направление смещения
+    выбирается по итоговому положению точки в осях
     Args:
         ax: Оси matplotlib
         xy: Точка привязки в координатах данных
@@ -415,45 +527,42 @@ def _note(ax: Any, xy: tuple[float, float], text: str, theme: Theme,
 
 
 def _info(ax: Any, rows: list[tuple[str, str, str]], theme: Theme,
+          panel: InfoPanelConfig,
           loc: tuple[float, float] = (0.02, 0.03)) -> None:
     """
     Рисует плашку параметров с выравниванием по колонкам.
-    Подписи, числа и единицы рисуются тремя отдельными блоками с одним
-    кеглем и одним межстрочным интервалом. Числа прижаты вправо по общей
-    оси, поэтому разряды стоят друг под другом независимо от того,
-    моноширинный шрифт или пропорциональный.
+    Вызывать после компоновки: размер плашки в пунктах переводится в доли
+    осей по итоговому размеру рамки
     Args:
         ax: Оси matplotlib
         rows: Строки вида (подпись, число, единица)
         theme: Оформление
+        panel: Геометрия плашки в пунктах
         loc: Положение левого нижнего угла в долях осей
     Returns:
         None
     """
     sx, sy = _pt_scale(ax)
-    row_pt = theme.tick_size * _INFO_LS
-    height_pt = 2.0 * _INFO_PAD + len(rows) * row_pt
+    row_pt = theme.tick_size * panel.linespacing
+    height_pt = 2.0 * panel.pad + len(rows) * row_pt
     x0, y0 = loc
     aspect = float(ax.bbox.height) / max(float(ax.bbox.width), 1.0)
     ax.add_patch(FancyBboxPatch(
-        (x0, y0), _INFO_W * sx, height_pt * sy,
+        (x0, y0), panel.width * sx, height_pt * sy,
         transform=ax.transAxes, mutation_aspect=aspect,
         boxstyle=f"round,pad=0,rounding_size={6.0 * sx:.6f}",
         facecolor=theme.panel_face,
         edgecolor=theme.accent if theme.glow else theme.spine_color,
         linewidth=0.9, alpha=0.94, zorder=29, clip_on=False))
-    top = y0 + (height_pt - _INFO_PAD) * sy
+    top = y0 + (height_pt - panel.pad) * sy
     common = dict(transform=ax.transAxes, va="top",
                   fontsize=theme.tick_size, family=_font(theme),
-                  linespacing=_INFO_LS, zorder=30)
-    ax.text(x0 + _INFO_PAD * sx, top,
-            "\n".join(r[0] for r in rows),
+                  linespacing=panel.linespacing, zorder=30)
+    ax.text(x0 + panel.pad * sx, top, "\n".join(r[0] for r in rows),
             ha="left", color=theme.text_dim, **common)
-    ax.text(x0 + _INFO_VAL_X * sx, top,
-            "\n".join(r[1] for r in rows),
+    ax.text(x0 + panel.value_x * sx, top, "\n".join(r[1] for r in rows),
             ha="right", color=theme.text, fontweight="bold", **common)
-    ax.text(x0 + _INFO_UNIT_X * sx, top,
-            "\n".join(r[2] for r in rows),
+    ax.text(x0 + panel.unit_x * sx, top, "\n".join(r[2] for r in rows),
             ha="left", color=theme.text_dim, **common)
 
 
@@ -502,9 +611,6 @@ def _summary(scene: Scene) -> list[tuple[str, str, str]]:
     Returns:
         Список строк вида (подпись, число, единица)
     """
-    st = scene.spacecraft(np.array([scene.t_ca]))[0]
-    titan = scene.ephemeris.state(scene.t_ca, scene.target_id)
-    v_rel = float(np.linalg.norm(st[3:] - titan[3:])) / 1e3
     tof = (scene.t_ca - scene.start_et) / DAY
     target = find(scene.catalog, scene.target_id)
     alt = (scene.periapsis_m - target.radius) / 1e3
@@ -512,13 +618,48 @@ def _summary(scene: Scene) -> list[tuple[str, str, str]]:
         ("Время перелета", f"{tof:.1f}", "сут"),
         ("Перицентр", f"{scene.periapsis_m / 1e3:.1f}", "км"),
         ("Высота", f"{alt:.1f}", "км"),
-        ("v отн. Титана", f"{v_rel:.3f}", "км/с"),
+        (f"v отн. {name_ru_gen(scene.target_id)}",
+         f"{scene.scales.v_rel_m_s / 1e3:.3f}", "км/с"),
     ]
+
+
+def _layout(fig: Any) -> None:
+    """
+    Фиксирует компоновку фигуры до установки границ и размещения текста
+    Args:
+        fig: Фигура matplotlib
+    Returns:
+        None
+    """
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+
+
+def _equal_frame(ax: Any, half_y: float,
+                 centre: tuple[float, float] = (0.0, 0.0)
+                 ) -> tuple[float, float]:
+    """
+    Задает равномасштабный кадр, согласованный с формой рамки.
+    Полуширина берется из фактического отношения сторон осей, поэтому
+    данные и рамка уже согласованы: matplotlib не корректирует границы
+    и не выдает предупреждений о конфликте аспекта
+    Args:
+        ax: Оси matplotlib
+        half_y: Желаемая полувысота кадра в координатах данных
+        centre: Центр кадра
+    Returns:
+        Пара (полуширина, полувысота) кадра
+    """
+    aspect = float(ax.bbox.width) / max(float(ax.bbox.height), 1.0)
+    half_x = half_y * aspect
+    ax.set_xlim(centre[0] - half_x, centre[0] + half_x)
+    ax.set_ylim(centre[1] - half_y, centre[1] + half_y)
+    ax.set_aspect("equal", adjustable="box")
+    return half_x, half_y
 
 
 def _save(fig: Any, path: Path, theme: Theme) -> None:
     """
-    Сохраняет фигуру с компоновкой и фоном темы
+    Сохраняет уже скомпонованную фигуру
     Args:
         fig: Фигура matplotlib
         path: Путь файла
@@ -527,90 +668,149 @@ def _save(fig: Any, path: Path, theme: Theme) -> None:
         None
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
     fig.savefig(path, dpi=theme.dpi, facecolor=fig.get_facecolor())
     plt.close(fig)
 
 
-def plot_transfer(scene: Scene, path: Path,
-                  theme: str | Theme = SCIENCE) -> None:
+def _arcs_inside(scene: Scene, ids: tuple[int, ...], times: np.ndarray,
+                 half_x: float, half_y: float) -> list[tuple[int, np.ndarray]]:
     """
-    Рисует траекторию перелета в проекции на плоскость эклиптики
+    Отбирает тела, чьи дуги целиком помещаются в кадр
     Args:
-        scene: Данные траектории и эфемерид
+        scene: Данные траектории и настроек
+        ids: NAIF ID кандидатов
+        times: Моменты времени, с TDB
+        half_x: Полуширина кадра, а.е.
+        half_y: Полувысота кадра, а.е.
+    Returns:
+        Список пар (NAIF ID, дуга в а.е.)
+    """
+    out: list[tuple[int, np.ndarray]] = []
+    for bid in ids:
+        arc = ecliptic_au(scene.body(bid, times))
+        if (float(np.max(np.abs(arc[:, 0]))) <= half_x
+                and float(np.max(np.abs(arc[:, 1]))) <= half_y):
+            out.append((bid, arc))
+    return out
+
+
+def plot_transfer(scene: Scene, path: Path,
+                  theme: str | Theme | None = None) -> None:
+    """
+    Рисует траекторию перелета в проекции на плоскость эклиптики.
+    Кадр строится по траектории аппарата: далекие планеты за горизонтом
+    кадра отсекаются, подписи близких тел разводятся раскладчиком
+    Args:
+        scene: Данные траектории и настроек
         path: Путь сохраняемого PNG
-        theme: Оформление: 'science' или 'cosmic'
+        theme: Оформление; None - из конфигурации
     Returns:
         None
     """
-    th = get_theme(theme)
-    times = np.linspace(scene.t[0], scene.t[-1], 1600)
+    th = _theme_for(scene, theme)
+    cfg = scene.viz.plots
+    notes, marks = cfg.notes, cfg.markers
+    times = np.linspace(scene.t[0], scene.t[-1], cfg.transfer.samples[0])
     sc = ecliptic_au(scene.spacecraft(times)[:, :3])
-    mu_sun = find(scene.catalog, 10).gm
-    fig, axes = _canvas(th, "Перелет Луна – Титан", (11.5, 8.6))
+    mu_sun = find(scene.catalog, SUN_ID).gm
+    title = (f"Перелет {name_ru(scene.departure_id)} - "
+             f"{name_ru(scene.target_id)}")
+    fig, axes = _canvas(th, title, cfg.transfer.figsize)
     ax = axes[0, 0]
     _style(ax, th, "X, а.е.", "Y, а.е.",
-           "Проекция на плоскость эклиптики · эпоха J2000")
-    _backdrop(ax, th)
-    for bid in _PLANETS:
-        color = th.body_colors[bid]
+           "Проекция на плоскость эклиптики - эпоха J2000")
+    _backdrop(ax, th, scene.viz.animation.seed)
+    _layout(fig)
+    half_y = float(np.max(np.abs(sc[:, :2]))) * cfg.overview_margin
+    half_x, half_y = _equal_frame(ax, half_y)
+    visible = _arcs_inside(scene, scene.display.orbits, times,
+                           half_x, half_y)
+    labels = set(scene.display.labels)
+    ranks = _priority(scene)
+    colors: dict[int, str] = {}
+    obstacles: list[tuple[tuple[float, float], float]] = []
+    requests: list[LabelRequest] = []
+    for bid, arc in visible:
+        color = _body_color_for(th, bid)
+        colors[bid] = color
         st0 = scene.ephemeris.state(scene.start_et, bid)
         ellipse = osculating_ellipse(st0[:3], st0[3:], mu_sun, 500)
         if ellipse is not None:
             xy = ecliptic_au(ellipse)
             ax.plot(xy[:, 0], xy[:, 1], color=color,
                     alpha=th.orbit_alpha, lw=0.9, linestyle=":", zorder=2)
-        arc = ecliptic_au(scene.body(bid, times))
         ax.plot(arc[:, 0], arc[:, 1], color=color, alpha=0.9, lw=1.3,
-                zorder=4, label=_NAMES[bid])
-        _body(ax, arc[-1, 0], arc[-1, 1], color, 52.0, th, zorder=9)
-        ax.text(arc[-1, 0] + 0.30, arc[-1, 1] + 0.30, _NAMES[bid],
-                color=color, fontsize=th.tick_size - 0.5,
-                family=_font(th), zorder=10)
+                zorder=4,
+                label=name_ru(bid) if bid in labels else None)
+    shown = {bid for bid, _ in visible}
+    ends: dict[int, np.ndarray] = {bid: arc[-1] for bid, arc in visible}
+    for bid in scene.display.bodies:
+        end = ecliptic_au(scene.body(bid, times[-1:]))[0]
+        if abs(end[0]) > half_x or abs(end[1]) > half_y:
+            continue
+        ends.setdefault(bid, end)
+    for bid, end in ends.items():
+        color = colors.get(bid) or _body_color_for(th, bid)
+        colors[bid] = color
+        radius = _body(ax, end[0], end[1], color, spec(bid).marker, th,
+                       zorder=9)
+        obstacles.append(((float(end[0]), float(end[1])), radius))
+        if bid in labels:
+            requests.append(LabelRequest(
+                bid, (float(end[0]), float(end[1])), name_ru(bid),
+                ranks.get(bid, 9)))
     if th.gradient:
         _gradient(ax, sc[:, :2], th.trajectory_lw, th, zorder=6)
     else:
         _line(ax, sc[:, 0], sc[:, 1], th.trajectory, th.trajectory_lw,
               th, zorder=6)
     ax.plot([], [], color=th.trajectory, lw=th.trajectory_lw, label="КА")
-    _sun(ax, th)
-    _body(ax, sc[0, 0], sc[0, 1], th.accent, 70.0, th, zorder=11)
+    if scene.viz.display.include_sun:
+        _sun(ax, th)
+        obstacles.append(((0.0, 0.0), 9.0 * th.body_scale))
+    start_r = _body(ax, sc[0, 0], sc[0, 1], th.accent, marks.start, th,
+                    zorder=11)
+    obstacles.append(((float(sc[0, 0]), float(sc[0, 1])), start_r))
     ca = ecliptic_au(scene.spacecraft(np.array([scene.t_ca]))[:, :3])[0]
-    _body(ax, ca[0], ca[1], th.warn, 210.0, th, zorder=12, marker="*")
+    ca_r = _body(ax, ca[0], ca[1], th.warn, marks.periapsis, th,
+                 zorder=12, marker="*")
+    obstacles.append(((float(ca[0]), float(ca[1])), ca_r))
+    _tags(ax, th, requests, obstacles, colors)
     _note(ax, (sc[0, 0], sc[0, 1]),
-          f"Старт\n{_utc(scene.start_et)}", th, (18.0, -30.0), th.accent)
+          f"Старт\n{_utc(scene.start_et)}", th, notes.start, th.accent)
     _note(ax, (ca[0], ca[1]),
           f"Перицентр {scene.periapsis_m / 1e3:.0f} км\n{_utc(scene.t_ca)}",
-          th, (-70.0, -34.0), th.warn)
-    _info(ax, _summary(scene), th, (0.02, 0.03))
+          th, notes.transfer_periapsis, th.warn)
+    _info(ax, _summary(scene), th, cfg.info_panel, (0.02, 0.03))
     _legend(ax, th, "upper right", ncols=1)
-    ax.set_aspect("equal")
-    limit = float(np.max(np.abs(sc))) * 1.18
-    ax.set_xlim(-limit * 1.15, limit * 1.15)
-    ax.set_ylim(-limit, limit)
     _save(fig, path, th)
 
 
 def plot_speed(scene: Scene, path: Path,
-               theme: str | Theme = SCIENCE) -> None:
+               theme: str | Theme | None = None) -> None:
     """
-    Рисует гелиоцентрическую скорость за полет и у системы Сатурна
+    Рисует гелиоцентрическую скорость за полет и у системы цели
     Args:
-        scene: Данные траектории и эфемерид
+        scene: Данные траектории и настроек
         path: Путь сохраняемого PNG
-        theme: Оформление: 'science' или 'cosmic'
+        theme: Оформление; None - из конфигурации
     Returns:
         None
     """
-    th = get_theme(theme)
-    times = np.linspace(scene.t[0], scene.t[-1], 3000)
+    th = _theme_for(scene, theme)
+    cfg = scene.viz.plots
+    notes = cfg.notes
+    half = scene.viz.windows.speed_zoom_tau * scene.scales.tau_s
+    primary = name_ru(scene.primary_id)
+    primary_gen = name_ru_gen(scene.primary_id)
+    times = np.linspace(scene.t[0], scene.t[-1], cfg.speed.samples[0])
     speed = np.linalg.norm(scene.spacecraft(times)[:, 3:], axis=1) / 1e3
     days = scene.days(times)
     ca_day = float(scene.days(np.array([scene.t_ca]))[0])
     fig, axes = _canvas(th, "Гелиоцентрическая скорость аппарата",
-                        (14.0, 5.6), ncols=2)
+                        cfg.speed.figsize, ncols=2)
     for ax in axes[0]:
-        _backdrop(ax, th)
+        _backdrop(ax, th, scene.viz.animation.seed)
     ax = axes[0, 0]
     _style(ax, th, "Сутки от старта", "|v|, км/с", "Весь перелет")
     ax.fill_between(days, speed, speed.min() * 0.9, color=th.trajectory,
@@ -618,64 +818,73 @@ def plot_speed(scene: Scene, path: Path,
     _line(ax, days, speed, th.trajectory, th.trajectory_lw, th, zorder=6)
     ax.axvline(ca_day, color=th.warn, lw=1.1, linestyle="--", alpha=0.9,
                zorder=5)
-    i_max, i_min = int(np.argmax(speed)), int(np.argmin(speed))
-    _note(ax, (days[i_max], speed[i_max]),
-          f"max {speed[i_max]:.2f} км/с", th, (16.0, -14.0), th.accent)
-    _note(ax, (days[i_min], speed[i_min]),
-          f"min {speed[i_min]:.2f} км/с", th, (-16.0, 14.0), th.warn)
     ax.set_xlim(days[0], days[-1])
-    ax = axes[0, 1]
-    _style(ax, th, "Сутки от старта", "|v|, км/с",
-           "Окрестность системы Сатурна · ±5 суток")
-    win = np.linspace(scene.t_ca - 5 * DAY, scene.t_ca + 5 * DAY, 2200)
+    ax2 = axes[0, 1]
+    _style(ax2, th, "Сутки от старта", "|v|, км/с",
+           f"Окрестность {primary_gen} - +/-{half / DAY:.3g} сут")
+    win = np.linspace(scene.t_ca - half, scene.t_ca + half,
+                      cfg.speed.samples[0])
     v_sc = np.linalg.norm(scene.spacecraft(win)[:, 3:], axis=1) / 1e3
-    v_sat = np.linalg.norm(
+    v_pri = np.linalg.norm(
         np.array([scene.ephemeris.state(float(t), scene.primary_id)[3:]
                   for t in win]), axis=1) / 1e3
     w_days = scene.days(win)
-    ax.fill_between(w_days, v_sc, v_sat.min() * 0.95,
-                    color=th.trajectory, alpha=th.fill_alpha, zorder=3)
-    _line(ax, w_days, v_sc, th.trajectory, th.trajectory_lw, th, zorder=6)
-    _line(ax, w_days, v_sat, th.body_colors[699], 1.4, th, zorder=5,
+    ax2.fill_between(w_days, v_sc, max(v_pri.min() * 0.95, 0.0),
+                     color=th.trajectory, alpha=th.fill_alpha, zorder=3)
+    _line(ax2, w_days, v_sc, th.trajectory, th.trajectory_lw, th, zorder=6)
+    primary_color = _body_color_for(th, scene.primary_id)
+    _line(ax2, w_days, v_pri, primary_color, 1.4, th, zorder=5,
           linestyle="--")
-    ax.plot([], [], color=th.trajectory, lw=th.trajectory_lw, label="КА")
-    ax.plot([], [], color=th.body_colors[699], lw=1.4, linestyle="--",
-            label="Сатурн")
-    ax.axvline(ca_day, color=th.warn, lw=1.1, linestyle=":",
-               label="Сближение", zorder=5)
-    _legend(ax, th, "upper right")
-    ax.set_xlim(w_days[0], w_days[-1])
+    ax2.plot([], [], color=th.trajectory, lw=th.trajectory_lw, label="КА")
+    ax2.plot([], [], color=primary_color, lw=1.4, linestyle="--",
+             label=primary)
+    ax2.axvline(ca_day, color=th.warn, lw=1.1, linestyle=":",
+                label="Сближение", zorder=5)
+    ax2.set_xlim(w_days[0], w_days[-1])
+    _layout(fig)
+    i_max, i_min = int(np.argmax(speed)), int(np.argmin(speed))
+    _note(ax, (days[i_max], speed[i_max]),
+          f"max {speed[i_max]:.2f} км/с", th, notes.speed_max, th.accent)
+    _note(ax, (days[i_min], speed[i_min]),
+          f"min {speed[i_min]:.2f} км/с", th, notes.speed_min, th.warn)
+    _legend(ax2, th, "upper right")
     _save(fig, path, th)
 
 
 def plot_distance(scene: Scene, path: Path,
-                  theme: str | Theme = SCIENCE) -> None:
+                  theme: str | Theme | None = None) -> None:
     """
-    Рисует трехмерное расстояние до Титана в логарифмическом масштабе
+    Рисует трехмерное расстояние до цели в логарифмическом масштабе
     Args:
-        scene: Данные траектории и эфемерид
+        scene: Данные траектории и настроек
         path: Путь сохраняемого PNG
-        theme: Оформление: 'science' или 'cosmic'
+        theme: Оформление; None - из конфигурации
     Returns:
         None
     """
-    th = get_theme(theme)
+    th = _theme_for(scene, theme)
+    cfg = scene.viz.plots
+    n_out, n_zoom, n_tail = cfg.distance.samples
+    half = scene.viz.windows.approach_tau * scene.scales.tau_s
+    target_name = name_ru(scene.target_id)
+    target_gen = name_ru_gen(scene.target_id)
     times = np.concatenate([
-        np.linspace(scene.t[0], scene.t_ca - 2 * DAY, 2200),
-        np.linspace(scene.t_ca - 2 * DAY, scene.t_ca + 2 * DAY, 2600),
-        np.linspace(scene.t_ca + 2 * DAY, scene.t[-1], 500)])
+        np.linspace(scene.t[0], scene.t_ca - half, n_out),
+        np.linspace(scene.t_ca - half, scene.t_ca + half, n_zoom),
+        np.linspace(scene.t_ca + half, scene.t[-1], n_tail)])
     dist = scene.distance(scene.target_id, times) / 1e3
     days = scene.days(times)
     target = find(scene.catalog, scene.target_id)
     peri_km = scene.periapsis_m / 1e3
     ca_day = float(scene.days(np.array([scene.t_ca]))[0])
-    fig, axes = _canvas(th, "Расстояние аппарат – Титан", (11.5, 7.0))
+    fig, axes = _canvas(th, f"Расстояние аппарат - {target_name}",
+                        cfg.distance.figsize)
     ax = axes[0, 0]
     _style(ax, th, "Сутки от старта", "Расстояние, км",
-           "Трехмерное расстояние · логарифмическая шкала")
-    _backdrop(ax, th)
+           "Трехмерное расстояние - логарифмическая шкала")
+    _backdrop(ax, th, scene.viz.animation.seed)
     ax.set_yscale("log")
-    ax.axvspan(ca_day - 2.0, ca_day + 2.0, color=th.warn,
+    ax.axvspan(ca_day - half / DAY, ca_day + half / DAY, color=th.warn,
                alpha=0.12 if th.glow else 0.07, zorder=2)
     ax.fill_between(days, dist, peri_km * 0.6, color=th.trajectory,
                     alpha=th.fill_alpha, zorder=3)
@@ -684,103 +893,127 @@ def plot_distance(scene: Scene, path: Path,
                label=f"Перицентр {peri_km:.1f} км")
     ax.axhline(target.radius / 1e3, color=th.text_dim, lw=1.2,
                linestyle=":", zorder=5,
-               label=f"Поверхность Титана {target.radius / 1e3:.0f} км")
-    _body(ax, ca_day, peri_km, th.warn, 190.0, th, zorder=12, marker="*")
+               label=f"Радиус {target_gen} {target.radius / 1e3:.0f} км")
+    _body(ax, ca_day, peri_km, th.warn, cfg.markers.distance_periapsis,
+          th, zorder=12, marker="*")
+    ax.set_xlim(days[0], days[-1])
+    ax.set_ylim(peri_km * 0.55, dist.max() * 2.2)
+    _layout(fig)
     _note(ax, (ca_day, peri_km),
           f"{peri_km:.1f} км\nвысота "
           f"{(scene.periapsis_m - target.radius) / 1e3:.0f} км",
-          th, (-18.0, 20.0), th.warn)
-    _info(ax, _summary(scene), th, (0.02, 0.04))
+          th, cfg.notes.distance_periapsis, th.warn)
+    _info(ax, _summary(scene), th, cfg.info_panel, (0.02, 0.04))
     _legend(ax, th, "upper right")
-    ax.set_xlim(days[0], days[-1])
-    ax.set_ylim(peri_km * 0.55, dist.max() * 2.2)
     _save(fig, path, th)
 
 
-def plot_saturn_system(scene: Scene, path: Path,
-                       theme: str | Theme = SCIENCE) -> None:
+def plot_system(scene: Scene, path: Path,
+                theme: str | Theme | None = None) -> None:
     """
-    Рисует пролет в системе Сатурна относительно его центра
+    Рисует пролет в системе центрального тела относительно его центра.
+    Кадр строится по орбите цели вокруг центрального тела: орбита
+    заполняет кадр, подписи разводятся раскладчиком
     Args:
-        scene: Данные траектории и эфемерид
+        scene: Данные траектории и настроек
         path: Путь сохраняемого PNG
-        theme: Оформление: 'science' или 'cosmic'
+        theme: Оформление; None - из конфигурации
     Returns:
         None
     """
-    th = get_theme(theme)
-    win = np.linspace(scene.t_ca - 8 * DAY, scene.t_ca + 8 * DAY, 3200)
-    sat = scene.body(scene.primary_id, win)
+    th = _theme_for(scene, theme)
+    cfg = scene.viz.plots
+    half = scene.viz.windows.system_zoom_tau * scene.scales.tau_s
+    primary = name_ru(scene.primary_id)
+    primary_gen = name_ru_gen(scene.primary_id)
+    target_name = name_ru(scene.target_id)
+    target_gen = name_ru_gen(scene.target_id)
+    win = np.linspace(scene.t_ca - half, scene.t_ca + half,
+                      cfg.system.samples[0])
+    pri = scene.body(scene.primary_id, win)
     scale = AU / 1e9
-    sc_rel = ecliptic_au(scene.spacecraft(win)[:, :3] - sat) * scale
-    titan_rel = ecliptic_au(scene.body(scene.target_id, win) - sat) * scale
+    sc_rel = ecliptic_au(scene.spacecraft(win)[:, :3] - pri) * scale
+    tgt_rel = ecliptic_au(scene.body(scene.target_id, win) - pri) * scale
     ca_rel = ecliptic_au(
         scene.spacecraft(np.array([scene.t_ca]))[:, :3]
         - scene.body(scene.primary_id, np.array([scene.t_ca]))) * scale
-    fig, axes = _canvas(th, "Пролет в системе Сатурна", (10.5, 8.6))
+    fig, axes = _canvas(th, f"Пролет в системе {primary_gen}",
+                        cfg.system.figsize)
     ax = axes[0, 0]
-    _style(ax, th, "X относительно Сатурна, млн км",
-           "Y относительно Сатурна, млн км",
-           "Окно ±8 суток от максимального сближения")
-    _backdrop(ax, th)
-    _line(ax, titan_rel[:, 0], titan_rel[:, 1], th.body_colors[606],
-          1.5, th, zorder=5)
+    _style(ax, th, f"X относительно {primary_gen}, млн км",
+           f"Y относительно {primary_gen}, млн км",
+           f"Окно +/-{half / DAY:.3g} сут от максимального сближения")
+    _backdrop(ax, th, scene.viz.animation.seed)
+    _layout(fig)
+    orbit = scene.scales.target_orbit_au * AU / 1e9
+    span = cfg.system_margin * max(orbit,
+                                   float(np.max(np.abs(tgt_rel))))
+    _equal_frame(ax, span)
+    tgt_color = _body_color_for(th, scene.target_id)
+    primary_color = _body_color_for(th, scene.primary_id)
+    _line(ax, tgt_rel[:, 0], tgt_rel[:, 1], tgt_color, 1.5, th, zorder=5)
     if th.gradient:
         _gradient(ax, sc_rel[:, :2], th.trajectory_lw, th, zorder=6)
     else:
         _line(ax, sc_rel[:, 0], sc_rel[:, 1], th.trajectory,
               th.trajectory_lw, th, zorder=6)
-    ax.plot([], [], color=th.body_colors[606], lw=1.5, label="Титан")
+    ax.plot([], [], color=tgt_color, lw=1.5, label=target_name)
     ax.plot([], [], color=th.trajectory, lw=th.trajectory_lw, label="КА")
-    span = float(np.max(np.abs(np.vstack([sc_rel, titan_rel])))) * 1.15
+    ax.plot([], [], marker="o", color="none",
+            markerfacecolor=primary_color, markersize=7, label=primary)
     if th.glow:
-        for mult, alpha, lw in ((1.0, 0.75, 1.9), (0.66, 0.45, 1.1)):
-            ax.add_patch(Ellipse((0.0, 0.0), span * 0.20 * mult,
-                                 span * 0.070 * mult, angle=-18.0,
-                                 fill=False, edgecolor="#F2D9A0",
-                                 linewidth=lw, alpha=alpha, zorder=7))
-    _body(ax, 0.0, 0.0, th.body_colors[699], 200.0, th, zorder=8)
-    ax.text(span * 0.055, span * 0.055, "Сатурн",
-            color=th.body_colors[699], fontsize=th.tick_size,
-            family=_font(th), zorder=10)
-    titan_ca = ecliptic_au(
+        _rings(ax, span, scene.primary_id)
+    obstacles: list[tuple[tuple[float, float], float]] = []
+    radius = _body(ax, 0.0, 0.0, primary_color, cfg.markers.primary, th,
+                   zorder=8)
+    obstacles.append(((0.0, 0.0), radius))
+    tgt_ca = ecliptic_au(
         scene.body(scene.target_id, np.array([scene.t_ca]))
         - scene.body(scene.primary_id, np.array([scene.t_ca]))) * scale
-    _body(ax, titan_ca[0, 0], titan_ca[0, 1], th.body_colors[606],
-          90.0, th, zorder=10)
-    _body(ax, ca_rel[0, 0], ca_rel[0, 1], th.warn, 230.0, th,
-          zorder=12, marker="*")
+    radius = _body(ax, tgt_ca[0, 0], tgt_ca[0, 1], tgt_color,
+                   cfg.markers.target, th, zorder=10)
+    obstacles.append(((float(tgt_ca[0, 0]), float(tgt_ca[0, 1])), radius))
+    ca_r = _body(ax, ca_rel[0, 0], ca_rel[0, 1], th.warn,
+                 cfg.markers.system_periapsis, th, zorder=12, marker="*")
+    obstacles.append(((float(ca_rel[0, 0]), float(ca_rel[0, 1])), ca_r))
+    requests = [
+        LabelRequest(scene.target_id,
+                     (float(tgt_ca[0, 0]), float(tgt_ca[0, 1])),
+                     target_name, 0),
+        LabelRequest(scene.primary_id, (0.0, 0.0), primary, 1),
+    ]
+    _tags(ax, th, requests, obstacles,
+          {scene.target_id: tgt_color, scene.primary_id: primary_color})
     _note(ax, (ca_rel[0, 0], ca_rel[0, 1]),
-          f"Перицентр\n{scene.periapsis_m / 1e3:.0f} км от центра Титана",
-          th, (20.0, -20.0), th.warn)
-    _info(ax, _summary(scene), th, (0.02, 0.03))
+          f"Перицентр\n{scene.periapsis_m / 1e3:.0f} км "
+          f"от центра {target_gen}",
+          th, cfg.notes.system_periapsis, th.warn)
+    _info(ax, _summary(scene), th, cfg.info_panel, (0.02, 0.03))
     _legend(ax, th, "upper right")
-    ax.set_aspect("equal")
-    ax.set_xlim(-span, span)
-    ax.set_ylim(-span, span)
     _save(fig, path, th)
 
 
-def make_all(scene: Scene, out_dir: Path,
-             theme: str | Theme = SCIENCE) -> list[Path]:
+def make_all(scene: Scene, out_dir: Path | None = None,
+             theme: str | Theme | None = None) -> list[Path]:
     """
     Строит все четыре графика в заданном оформлении
     Args:
-        scene: Данные траектории и эфемерид
-        out_dir: Каталог для сохранения PNG
-        theme: Оформление: 'science' или 'cosmic'
+        scene: Данные траектории и настроек
+        out_dir: Каталог для PNG; None - из конфигурации
+        theme: Оформление; None - из конфигурации
     Returns:
         Список путей созданных файлов
     """
-    th = get_theme(theme)
-    out_dir = Path(out_dir)
-    jobs = (("transfer_ecliptic.png", plot_transfer),
-            ("speed_profile.png", plot_speed),
-            ("titan_distance.png", plot_distance),
-            ("saturn_system.png", plot_saturn_system))
+    cfg = scene.viz.plots
+    th = _theme_for(scene, theme)
+    base = Path(cfg.out_dir if out_dir is None else out_dir)
+    jobs = ((cfg.transfer.filename, plot_transfer),
+            (cfg.speed.filename, plot_speed),
+            (cfg.distance.filename, plot_distance),
+            (cfg.system.filename, plot_system))
     paths: list[Path] = []
     for name, func in jobs:
-        path = out_dir / name
+        path = base / name
         func(scene, path, th)
         paths.append(path)
     return paths
