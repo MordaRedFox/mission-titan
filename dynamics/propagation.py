@@ -13,6 +13,9 @@ from .ephemeris import EphemerisProvider
 
 Rhs: TypeAlias = Callable[[float, np.ndarray], np.ndarray]
 Event: TypeAlias = Callable[[float, np.ndarray], float]
+# Абсолютные пороги лежат ниже rtol * (типичная величина компоненты),
+# иначе они подавляют относительный контроль и шаг выбирается только
+# по части переменных. Типичные масштабы: |r| ~ 1e12 м, |v| ~ 1e4 м/с
 DEFAULT_ATOL: np.ndarray = np.array([1e-4, 1e-4, 1e-4, 1e-11, 1e-11, 1e-11])
 
 
@@ -124,7 +127,7 @@ def propagate(rhs: Rhs, t0: float, state0: np.ndarray, t1: float, *,
         t1: Конечная эпоха TDB, с; может быть меньше t0 (обратный ход)
         rtol: Относительный допуск (не ниже 2.22e-14 для DOP853)
         atol: Вектор абсолютных порогов по 6 компонентам
-        events: Функции событий; пустой кортеж означает отсутствие событий
+        events: Функции событий; пустая последовательность - без событий
         dense: Строить непрерывное решение
         max_step: Ограничение шага, с
     Returns:
@@ -153,22 +156,31 @@ def closest_approach(prop: Propagation, ephemeris: EphemerisProvider,
                      target_id: int, candidates: Sequence[float] | None = None
                      ) -> tuple[float, float, np.ndarray]:
     """
-    Находит истинный минимум расстояния по событиям, а не по сетке
+    Находит истинный минимум расстояния по событиям, а не по сетке.
+    Кандидаты принимаются в любой последовательности, включая
+    numpy-массив: проверка на пустоту выполняется по длине, а не по
+    истинности объекта
     Args:
         prop: Результат интегрирования
         ephemeris: Провайдер состояний цели
         target_id: NAIF ID целевого тела
-        candidates: Моменты-кандидаты; по умолчанию концы интервала
+        candidates: Моменты-кандидаты; None или пустая - концы интервала
     Returns:
         Тройка (эпоха сближения, расстояние в м, состояние КА)
     """
-    times = list(candidates) if candidates else [prop.t[0], prop.t[-1]]
+    ends = [float(prop.t[0]), float(prop.t[-1])]
+    if candidates is None:
+        times = ends
+    else:
+        times = [float(t) for t in candidates]
+        if not times:
+            times = ends
     best: tuple[float, float, np.ndarray] | None = None
     for et in times:
-        state = prop.state_at(float(et))
+        state = prop.state_at(et)
         dist = float(np.linalg.norm(
-            state[:3] - ephemeris.state(float(et), target_id)[:3]))
+            state[:3] - ephemeris.state(et, target_id)[:3]))
         if best is None or dist < best[1]:
-            best = (float(et), dist, state)
+            best = (et, dist, state)
     assert best is not None
     return best

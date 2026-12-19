@@ -13,8 +13,8 @@ import json
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from types import UnionType
-from typing import (Any, Literal, Union, Sequence, get_args, get_origin,
-                    get_type_hints)
+from typing import (Any, Literal, Sequence, Union, get_args,
+                    get_origin, get_type_hints)
 import yaml
 from .catalog import REFERENCE, SUN_ID, default_model_ids
 
@@ -50,7 +50,6 @@ THEME_NAMES: tuple[str, ...] = ("science", "cosmic")
 VIEW_NAMES: tuple[str, ...] = (
     "overview", "inner", "primary", "target", "follow", "free",
 )
-# Синонимы автоматического выбора для необязательных полей
 _AUTO_WORDS: frozenset[str] = frozenset({"auto", "automatic"})
 
 
@@ -547,8 +546,10 @@ class VisualizationConfig:
         Разрешает списки отображения относительно каталога сцены.
         Списки, заданные как auto/null, выводятся из состава каталога:
         тела - все кроме Солнца, подписи и орбиты - тела, обращающиеся
-        вокруг Солнца. Тела с ролью в миссии включаются всегда, если
-        присутствуют в каталоге. Отсутствующие в каталоге ID отбрасываются
+        вокруг Солнца. Роли миссии всегда попадают в тела и подписи.
+        В орбиты роли добавляются только для тел вокруг Солнца:
+        гелиоцентрическая орбита спутника волнистая и ее эллипс
+        повторял бы орбиту планеты
         Args:
             catalog_ids: NAIF ID тел, доступных в каталоге сцены
             roles: NAIF ID тел с ролью в миссии (отлет, цель, центр)
@@ -560,11 +561,12 @@ class VisualizationConfig:
         role_ids = tuple(int(i) for i in roles if int(i) in present)
 
         def pick(explicit: tuple[int, ...] | None,
-                 auto: tuple[int, ...]) -> tuple[int, ...]:
+                 auto: tuple[int, ...],
+                 forced: tuple[int, ...]) -> tuple[int, ...]:
             base = auto if explicit is None else tuple(
                 int(i) for i in explicit if int(i) in present)
             out = list(base)
-            for role in role_ids:
+            for role in forced:
                 if role != SUN_ID and role not in out:
                     out.append(role)
             return tuple(out)
@@ -573,10 +575,13 @@ class VisualizationConfig:
         planets = tuple(
             i for i in bodies_auto
             if REFERENCE[i].parent_id in (None, SUN_ID))
+        orbit_roles = tuple(
+            i for i in role_ids
+            if REFERENCE[i].parent_id in (None, SUN_ID))
         return DisplaySelection(
-            bodies=pick(self.display.bodies, bodies_auto),
-            labels=pick(self.display.labels, planets),
-            orbits=pick(self.display.orbits, planets),
+            bodies=pick(self.display.bodies, bodies_auto, role_ids),
+            labels=pick(self.display.labels, planets, role_ids),
+            orbits=pick(self.display.orbits, planets, orbit_roles),
         )
 
 
