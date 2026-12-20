@@ -1,0 +1,185 @@
+# mission.yaml - начальные условия, настройки расчета и отображения.
+# Единицы: *_km - километры, *_deg - градусы, *_m - метры, *_s - секунды.
+# Расчет переводится в СИ и радианы загрузчиком dynamics/config.py.
+# В разделе visualization достаточно переопределить нужные поля:
+# остальные берутся из схемы dynamics/config.py
+
+mission:
+  name: Луна - Титан, облет
+  mode: flyby                      # flyby | orbiter
+  start_utc: "2027-08-01T00:00:00"
+  flight_days: 870.0               # номинальное время перелета по Ламберту
+  post_flight_days: 30.0           # запас интегрирования после прицеливания
+  prograde: true                   # прямая ветвь переноса
+  departure_id: 301                # NAIF ID тела отлета
+  parking_altitude_km: 10000.0     # высота круговой парковки
+  departure_normal: auto           # auto | [nx, ny, nz] - нормаль парковки
+  target_id: 606                   # NAIF ID цели
+  primary_id: 699                  # центральное тело цели (сфера Хилла)
+  aim_altitude_km: 1000.0          # null - прямое попадание
+  b_plane_angle_deg: 0.0           # сторона облета в B-плоскости
+  capture_apoapsis_km: 20000.0     # апоцентр целевой орбиты захвата
+
+model:
+  # Притягивающие тела. Порядок задает раскладку таблицы эфемерид
+  bodies: [10, 1, 2, 399, 301, 4, 5, 699, 603, 604, 605, 606, 608, 7, 8]
+  relativity: true                 # 1PN поправка Солнца
+  oblateness: true                 # J2 планет
+
+numerics:
+  rtol: 1.0e-13                    # рабочий допуск: перицентр точен до ~5 м
+  correction_tol_m: 1000.0         # допустимая невязка пристрелки
+  max_iterations: 12               # итераций Ньютона на этап
+  max_dv: 1000.0                   # предел нормы поправки за итерацию, м/с
+  aim_refine_iters: 2              # внешних уточнений перицентра
+  continuation_start_km: 500000.0  # безопасный старт лестницы продолжения
+  continuation_ratio: 20.0         # делитель радиуса на ступень
+  guard_radius_factor: 0.7         # вход в эту сферу - неудачный шаг
+  floor_radius_factor: 0.9         # минимальный радиус лестницы
+  impact_radius_factor: 0.98       # терминальное событие столкновения
+  periapsis_tol_rel: 0.02          # допуск перицентра относительно высоты
+  periapsis_tol_min_m: 1000.0      # нижний порог допуска перицентра
+  lambert_check_tol: 1.0e-8        # порог проверки инвариантов Ламберта
+  segment_days: 2.0                # интервал аппроксимации эфемерид
+  degree: 8                        # минимальная степень Чебышева
+  margin_days: 30.0                # поля покрытия эфемерид
+
+paths:
+  kernel_dir: data/ephemeris
+  cache_dir: data/cache
+  output_file: data/trajectory/trajectory.npz
+  report_file: data/reports/mission.txt
+
+visualization:
+  # Какие тела рисовать. auto - вывод из состава model.bodies:
+  # тела - все кроме Солнца, подписи и орбиты - обращающиеся вокруг Солнца.
+  # Тела с ролью в миссии включаются всегда. Можно задать явный список ID
+  display:
+    bodies: auto
+    labels: auto
+    orbits: auto
+    include_sun: true
+
+  # Масштабы камеры заданы множителями, а не абсолютными а.е.,
+  # поэтому переносятся на любую цель без правки кода
+  views:
+    overview_margin: 1.20          # полувысота обзора / max|r_КА|
+    inner_au: 2.0                  # вид внутренней системы, а.е.
+    primary_orbit_factor: 17.0     # системный вид / радиус орбиты цели
+    primary_max_fraction: 0.9      # потолок системного вида в долях обзора
+    target_radius_factor: 14.0     # вид цели / радиус цели
+    zoom_min_radius_factor: 1.5    # предел зума в радиусах цели
+    zoom_max_factor: 3.0           # предел отдаления в долях обзора
+    follow_distance_divisor: 6.0   # следование: полувысота = расстояние / k
+    follow_min_radius_factor: 3.5  # нижний предел следования в радиусах цели
+    follow_max_fraction: 0.5       # верхний предел следования в долях обзора
+    damping: 0.30                  # сглаживание камеры за кадр
+    wheel_in: 0.80                 # прокрутка вверх
+    wheel_out: 1.25                # прокрутка вниз
+
+  # Окна - множители масштаба пролета tau = r_peri / v_rel
+  windows:
+    approach_tau: 1000.0           # подход: ~3.06 сут для Титана
+    flyby_tau: 16.0                # пролет: ~71 мин для Титана
+    speed_zoom_tau: 1600.0         # врезка скорости: ~4.9 сут
+    system_zoom_tau: 2600.0        # системное окно: ~8.0 сут
+    near_radius_factor: 800.0      # порог близости: ~2.06 млн км для Титана
+
+  animation:
+    frames: 1800                   # при 25 кадр/с - около 72 с
+    fps: 25
+    interval_ms: 40
+    speed: 1.0                     # кадров за такт
+    rate_min: 0.125
+    rate_max: 8.0
+    autopause: true                # остановка на максимальном сближении
+    blit: true
+    dpi: 90
+    figsize: [12.0, 8.5]
+    seed: 11
+    stars: 600
+    twinkle: 60
+    nebula: true
+    nebula_size: 240
+    trail: true
+    trail_window: 90
+    glow: true
+    labels: true
+    sparks: false
+    spark_capacity: 36
+    craft_scale: 0.018             # размер зонда в долях полувысоты кадра
+    size_cap: 40000.0
+    glow_cap: 60000.0
+    cruise_fraction: 0.45          # доля кадров на крейсерский участок
+    approach_fraction: 0.25        # доля кадров на подход; пролет - остаток
+    view: overview                 # overview | inner | primary | target | follow
+    ui_band: 0.155
+    button_x: [0.030, 0.150, 0.300, 0.415, 0.520, 0.665]
+    autopause_x: 0.790
+    fast_stars: 220                # число звезд в режиме --fast
+    hud:
+      scale: 0.8333                # общий размер табло (1 / 1.2)
+      x: 0.018
+      y: 0.972
+      width: 0.250
+      height: 0.292
+      font: 8.4
+      linespacing: 1.70
+      pad: 0.020
+      value_x: 0.168
+      unit_x: 0.178
+      title_font: 7.8
+      phase_font: 7.4
+      foot_font: 7.0
+      edge: "#1E4A66"
+      unit_color: "#5F86A3"
+
+  plots:
+    theme: science                 # science | cosmic
+    out_dir: images
+    cosmic_subdir: cosmic
+    overview_margin: 1.18
+    system_margin: 1.15
+    transfer:
+      figsize: [11.5, 8.6]
+      samples: [1600]
+      filename: transfer_ecliptic.png
+    speed:
+      figsize: [14.0, 5.6]
+      samples: [3000]
+      filename: speed_profile.png
+    distance:
+      figsize: [11.5, 7.0]
+      samples: [2200, 2600, 500]   # крейсер, окно сближения, хвост
+      filename: titan_distance.png # имя сохранено для совместимости с README
+    system:
+      figsize: [10.5, 8.6]
+      samples: [3200]
+      filename: saturn_system.png  # имя сохранено для совместимости с README
+    markers:
+      start: 70.0
+      periapsis: 210.0
+      distance_periapsis: 190.0
+      system_periapsis: 230.0
+      primary: 200.0
+      target: 90.0
+    notes:
+      start: [18.0, -30.0]
+      transfer_periapsis: [-70.0, -34.0]
+      speed_max: [16.0, -14.0]
+      speed_min: [-16.0, 14.0]
+      distance_periapsis: [-18.0, 20.0]
+      system_periapsis: [20.0, -20.0]
+    info_panel:
+      pad: 9.0
+      value_x: 152.0
+      unit_x: 159.0
+      width: 196.0
+      linespacing: 1.60
+
+  # Точечные переопределения полей темы. Остальные поля берутся из пресета
+  themes:
+    science:
+      dpi: 180
+    cosmic:
+      star_count: 520
